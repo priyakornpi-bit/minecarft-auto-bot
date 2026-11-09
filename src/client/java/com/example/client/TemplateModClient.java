@@ -17,7 +17,10 @@ import com.example.client.inventory.BlockPlacer;
 import com.example.client.inventory.InventoryManager;
 import com.example.client.navigation.GridPathfinder;
 import com.example.client.perception.PerceptionSnapshot;
+import com.example.client.planning.CookingManager;
 import com.example.client.planning.CraftingManager;
+import com.example.client.planning.FoodCatalog;
+import com.example.client.planning.FoodCatalog.FoodSource;
 import com.example.client.planning.OreCatalog;
 import com.example.client.planning.OreCatalog.OreType;
 import com.example.client.planning.ReplantPlanner;
@@ -126,6 +129,33 @@ public class TemplateModClient implements ClientModInitializer {
 	private static int mineBlockedTurns;
 	private static String lastNoticeText;
 	private static long lastNoticeTick;
+	// ---- หาอาหาร (/autobot food) ----
+	/** แหล่งอาหารที่ผู้เล่นเลือก: ล่าสัตว์ / เก็บผลไม้ / เก็บเกี่ยวฟาร์ม */
+	private static FoodSource foodSource = FoodSource.HUNT;
+	/** หาอาหารเองเมื่ออาหารในกระเป๋าเหลือน้อย */
+	private static boolean foodAuto = true;
+	/** เป้าหมายจำนวนอาหารในกระเป๋า (0 = ไม่มีงานหาอาหาร) */
+	private static int foodTaskTarget;
+	private static long foodAutoRetryTick;
+	private static int foodSearchTicks;
+	private static int foodScanCooldown;
+	private static LivingEntity targetAnimal;
+	private static int huntTicks;
+	private static BlockPos targetForage;
+	private static int forageTicks;
+	private static int forageUseCooldown;
+	private static final Set<Integer> ignoredAnimals = new HashSet<>();
+	private static final Set<BlockPos> ignoredForage = new HashSet<>();
+	/** แปลงที่เก็บเกี่ยวแล้ว → เมล็ดที่ต้องปลูกคืน */
+	private static final java.util.Map<BlockPos, String> harvestedCrops = new java.util.HashMap<>();
+	/** เตาที่กำลังเผาของอยู่ และเวลาที่ของจะสุก */
+	private static BlockPos cookFurnace;
+	private static long cookReadyTick;
+	private static int cookFailures;
+	private static int breadFailures;
+	/** บล็อกที่กำลังทุบเพื่อหนีจากจุดที่ติด */
+	private static BlockPos unstuckDigTarget;
+	private static int unstuckDigTicks;
 	private static final int STRIP_LONG_LEG = 32;
 	private static final int STRIP_SHORT_LEG = 3;
 	private static int mobAttackCooldown;
@@ -210,7 +240,54 @@ public class TemplateModClient implements ClientModInitializer {
 													startOreTask(Minecraft.getInstance(), type,
 															IntegerArgumentType.getInteger(context, "amount"));
 													return 1;
-												}))))));
+												}))))
+						.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("food")
+								.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("stop")
+										.executes(context -> {
+											stopFoodTask(Minecraft.getInstance(), "Food task cancelled by command.");
+											return 1;
+										}))
+								.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("source")
+										.then(RequiredArgumentBuilder.<FabricClientCommandSource, String>argument(
+												"source", StringArgumentType.word())
+												.suggests((context, builder) -> SharedSuggestionProvider.suggest(
+														java.util.Arrays.stream(FoodSource.values()).map(FoodSource::id), builder))
+												.executes(context -> {
+													FoodSource source = FoodCatalog.parseSource(
+															StringArgumentType.getString(context, "source"));
+													if (source == null) {
+														context.getSource().sendError(Component.literal(
+																"[Auto Bot] Unknown food source. Use: hunt, fruit or farm."));
+														return 0;
+													}
+													foodSource = source;
+													resetFoodSearch();
+													context.getSource().sendFeedback(Component.literal(
+															"[Auto Bot] Food source set to " + source.id() + "."));
+													return 1;
+												})))
+								.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("auto")
+										.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("on")
+												.executes(context -> {
+													foodAuto = true;
+													context.getSource().sendFeedback(Component.literal(
+															"[Auto Bot] I will gather food by myself when it runs low."));
+													return 1;
+												}))
+										.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("off")
+												.executes(context -> {
+													foodAuto = false;
+													context.getSource().sendFeedback(Component.literal(
+															"[Auto Bot] Automatic food gathering is off."));
+													return 1;
+												})))
+								.then(RequiredArgumentBuilder.<FabricClientCommandSource, Integer>argument(
+										"amount", IntegerArgumentType.integer(1, 256))
+										.executes(context -> {
+											startFoodTask(Minecraft.getInstance(),
+													IntegerArgumentType.getInteger(context, "amount"));
+											return 1;
+										})))));
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			onClientTick(client);
 			holdJumpInWater(client);
@@ -270,6 +347,12 @@ public class TemplateModClient implements ClientModInitializer {
 				pillarFailures = 0;
 				climbNoticeLog = null;
 				resetMineState();
+				resetFoodSearch();
+				ignoredAnimals.clear();
+				ignoredForage.clear();
+				cookFailures = 0;
+				breadFailures = 0;
+				unstuckDigTarget = null;
 				targetOre = null;
 				targetWood = null;
 				targetMob = null;
@@ -390,7 +473,7 @@ public class TemplateModClient implements ClientModInitializer {
 		// ห้ามวิ่งไปเก็บของตอนยืนบนเสา ไม่งั้นจะเดินตกเสา
 		boolean onPillar = pillarBase != null || isOnOwnScaffold(client);
 		boolean collecting = action == RlAction.FOLLOW_COMMAND || action == RlAction.GATHER
-				|| (oreTask != null && action == RlAction.MINE);
+				|| ((oreTask != null || foodTaskActive()) && action == RlAction.MINE);
 		if (collecting && !onPillar) {
 			if (targetItem == null || !targetItem.isAlive()) {
 				targetItem = findNearbyItem(client);
@@ -413,6 +496,9 @@ public class TemplateModClient implements ClientModInitializer {
 				return;
 			}
 		}
+		// อาหารมาก่อนงานอื่น (หิวตายก่อนขุดแร่เสร็จไม่ได้)
+		if ((action == RlAction.FOLLOW_COMMAND || action == RlAction.GATHER || action == RlAction.MINE)
+				&& runFoodTask(client)) return;
 		if (oreTask != null && (action == RlAction.FOLLOW_COMMAND || action == RlAction.GATHER
 				|| action == RlAction.MINE)) {
 			runOreTask(client);
@@ -445,7 +531,7 @@ public class TemplateModClient implements ClientModInitializer {
 			return true;
 		}
 		// อยู่บนเสา/กำลังต่อเสา/กำลังคราฟต์ เป็นการยืนนิ่งที่ตั้งใจ ไม่นับว่าติด
-		boolean intentionalStill = pillarBase != null || isOnOwnScaffold(client) || isCrafting()
+		boolean intentionalStill = pillarBase != null || isOnOwnScaffold(client) || isCrafting() || CookingManager.isBusy()
 				|| autoEating || player.containerMenu != player.inventoryMenu;
 		var o = client.options;
 		boolean anyInput = o.keyUp.isDown() || o.keyAttack.isDown() || o.keyUse.isDown() || o.keyJump.isDown();
@@ -477,6 +563,17 @@ public class TemplateModClient implements ClientModInitializer {
 		lastStuckTick = runTicks;
 		stuckAnchor = position;
 		stuckAnchorTick = runTicks;
+		// มีบล็อกขวางข้างหน้าที่ทุบได้: ทุบออกเลย (มือเปล่าก็ทุบได้ทุกบล็อก ยกเว้น bedrock)
+		BlockPos blocker = findBreakableBlocker(client);
+		if (blocker != null) {
+			unstuckDigTarget = blocker;
+			unstuckDigTicks = 0;
+			unstuckYaw = player.getYRot();
+			unstuckTicks = 15;
+			chatMessage(client, "Stuck: " + blockPath(client.level, blocker) + " is in the way. Breaking it to get out.");
+			performUnstuck(client);
+			return true;
+		}
 		String reason = stuckStreak >= 2 ? blameCurrentTarget(client) : "retrying";
 		chatMessage(client, "Stuck: walking but not moving for 2.5 seconds (" + reason + "). Backing off.");
 		clearPath();
@@ -497,6 +594,26 @@ public class TemplateModClient implements ClientModInitializer {
 	private static void performUnstuck(Minecraft client) {
 		var player = client.player;
 		var level = client.level;
+		if (unstuckDigTarget != null) {
+			if (isEmptyCollision(level, unstuckDigTarget)) {
+				unstuckDigTarget = findBreakableBlocker(client); // ทุบหัวแล้ว: ทุบช่องเท้าต่อถ้ายังขวาง
+				unstuckDigTicks = 0;
+			} else if (++unstuckDigTicks > 300) {
+				chatMessage(client, "Could not break " + blockPath(level, unstuckDigTarget) + " in 15 seconds. Turning away.");
+				unstuckDigTarget = null;
+				unstuckYaw = player.getYRot() + 90.0F;
+			}
+			if (unstuckDigTarget != null) {
+				unstuckTicks = Math.max(unstuckTicks, 2); // ทุบให้เสร็จก่อนค่อยเดิน
+				faceBlock(client, unstuckDigTarget);
+				client.options.keyUp.setDown(false);
+				client.options.keySprint.setDown(false);
+				client.options.keyJump.setDown(false);
+				selectToolForBlock(client, level.getBlockState(unstuckDigTarget));
+				client.options.keyAttack.setDown(true);
+				return;
+			}
+		}
 		player.setYRot(unstuckYaw);
 		player.setXRot(0.0F);
 		BlockPos feet = standingCell(client);
@@ -529,6 +646,15 @@ public class TemplateModClient implements ClientModInitializer {
 		}
 		// ติดตอนไล่/หนีมอนสเตอร์ (เช่น มีรั้วกั้น) ไม่เกี่ยวกับต้นไม้หรือของ อย่าทิ้งเป้าหมายอื่น
 		if (targetMob != null) return "mob behind an obstacle";
+		if (targetAnimal != null) {
+			ignoredAnimals.add(targetAnimal.getId());
+			targetAnimal = null;
+			return "animal unreachable";
+		}
+		if (targetForage != null) {
+			giveUpForage();
+			return "food unreachable";
+		}
 		if (targetItem != null) {
 			ignoredItems.add(targetItem.getId());
 			targetItem = null;
@@ -562,8 +688,7 @@ public class TemplateModClient implements ClientModInitializer {
 	}
 
 	private static boolean isCrafting() {
-		return CraftingManager.isWorkingOn("axe") || CraftingManager.isWorkingOn("pickaxe")
-				|| CraftingManager.isWorkingOn("shovel");
+		return CraftingManager.isBusy();
 	}
 
 	/**
@@ -582,7 +707,7 @@ public class TemplateModClient implements ClientModInitializer {
 	/** เลือก action ที่อนุญาตในสถานะปัจจุบัน แล้วฝึกจากรางวัลของช่วงก่อนหน้า */
 	private static RlAction chooseRlAction(Minecraft client) {
 		var player = client.player;
-		boolean needsWood = oreTask == null && ResourcePlanner.needsMoreWood(countLogs(client));
+		boolean needsWood = oreTask == null && !foodTaskActive() && ResourcePlanner.needsMoreWood(countLogs(client));
 		List<RlAction> legal = new ArrayList<>();
 		int food = player.getFoodData().getFoodLevel();
 		int foodSlot = findBestFoodSlot(player);
@@ -609,9 +734,11 @@ public class TemplateModClient implements ClientModInitializer {
 						player.getFoodData().getSaturationLevel(), completedWoodGoal);
 				RL_EPISODE.addReward(reward);
 			}
-			RlCommand command = oreTask != null ? RlCommand.MINE_ORE
+			RlCommand command = foodTaskActive() ? RlCommand.KEEP_FED
+					: oreTask != null ? RlCommand.MINE_ORE
 					: needsWood ? RlCommand.GATHER_WOOD : RlCommand.FOLLOW_USER_COMMAND;
-			String context = oreTask != null ? "ore=" + oreTask.id()
+			String context = foodTaskActive() ? "food=" + foodSource.id()
+					: oreTask != null ? "ore=" + oreTask.id()
 					: "wood-target=" + ResourcePlanner.woodTarget();
 			RlState state = RlState.observe(command, latestPerception, player, context);
 			activeRlAction = RL_EPISODE.chooseAction(state, legal);
@@ -705,6 +832,605 @@ public class TemplateModClient implements ClientModInitializer {
 		client.options.keyUp.setDown(false);
 		client.options.keySprint.setDown(false);
 		client.options.keyAttack.setDown(distance <= 4.5);
+	}
+
+	// ===================== หาอาหาร (/autobot food) =====================
+
+	private static final int FOOD_LOW_STOCK = 3;
+	private static final int FOOD_AUTO_TARGET = 8;
+
+	/** จำนวนอาหารในกระเป๋า: ของกินได้ + ของดิบที่เผาได้ + ข้าวสาลี (3 ต้น = ขนมปัง 1 ก้อน) */
+	private static int foodStock(Minecraft client) {
+		var inventory = client.player.getInventory();
+		int food = BlockPlacer.count(inventory, stack -> {
+			String path = BlockPlacer.pathOf(stack);
+			return FoodCatalog.isSafeToEat(path) || FoodCatalog.isCookable(path);
+		});
+		return food + countItemPath(client, "wheat") / 3;
+	}
+
+	private static int countItemPath(Minecraft client, String path) {
+		return BlockPlacer.count(client.player.getInventory(), stack -> BlockPlacer.pathOf(stack).equals(path));
+	}
+
+	private static int rawCookableCount(Minecraft client) {
+		return BlockPlacer.count(client.player.getInventory(), stack -> FoodCatalog.isCookable(BlockPlacer.pathOf(stack)));
+	}
+
+	private static boolean foodTaskActive() {
+		return foodTaskTarget > 0;
+	}
+
+	private static void startFoodTask(Minecraft client, int amount) {
+		int stock = foodStock(client);
+		foodTaskTarget = stock + amount;
+		resetFoodSearch();
+		cookFailures = 0;
+		breadFailures = 0;
+		chatMessage(client, "Food task: gather " + amount + " food by " + foodSource.id() + " (have " + stock + ").");
+		if (!autoMode) chatMessage(client, "Press , to start the bot.");
+	}
+
+	private static void stopFoodTask(Minecraft client, String reason) {
+		if (!foodTaskActive()) return;
+		foodTaskTarget = 0;
+		resetFoodSearch();
+		clearPath();
+		if (autoMode) stopInputs(client);
+		if (reason != null) chatMessage(client, reason);
+	}
+
+	private static void resetFoodSearch() {
+		targetAnimal = null;
+		targetForage = null;
+		forageTicks = 0;
+		huntTicks = 0;
+		foodSearchTicks = 0;
+		foodScanCooldown = 0;
+	}
+
+	/** อาหารใกล้หมด: เริ่มหาเอง (ไม่เริ่มตอนอยู่ใต้ดิน เพราะไม่มีสัตว์หรือพืชให้หา) */
+	private static void checkAutoFood(Minecraft client) {
+		if (!foodAuto || foodTaskActive() || runTicks < foodAutoRetryTick) return;
+		int stock = foodStock(client);
+		boolean starving = client.player.getFoodData().getFoodLevel() <= 6 && stock == 0;
+		if (stock >= FOOD_LOW_STOCK && !starving) return;
+		if (!client.level.canSeeSky(client.player.blockPosition().above())) {
+			oreNotice(client, "Food is low (" + stock + " left) but I am underground. Bring food or take me to the surface.");
+			return;
+		}
+		foodTaskTarget = Math.max(FOOD_AUTO_TARGET, stock + 1);
+		resetFoodSearch();
+		chatMessage(client, "Food is low (" + stock + " left). Gathering food by " + foodSource.id() + ".");
+	}
+
+	/**
+	 * ลำดับงานอาหารในแต่ละ tick:
+	 * [1] ของในเตาสุกแล้ว → กลับไปเก็บ  [2] มีข้าวสาลี 3 ต้น → อบขนมปัง
+	 * [3] อาหารครบแล้ว → เอาของดิบไปเผา แล้วจบงาน  [4] ยังไม่ครบ → หาจากแหล่งที่ผู้เล่นเลือก
+	 * @return true ถ้า tick นี้ใช้ไปกับเรื่องอาหาร
+	 */
+	private static boolean runFoodTask(Minecraft client) {
+		if (isOnOwnScaffold(client)) return false;
+		if (cookFurnace != null && runTicks >= cookReadyTick) return tendFurnace(client);
+		checkAutoFood(client);
+		if (!foodTaskActive()) return false;
+
+		if (countItemPath(client, "wheat") >= 3 && breadFailures < 3) {
+			CraftingManager.CraftingStatus status = craftAtTable(client, "bread", false);
+			if (status == CraftingManager.CraftingStatus.WORKING) return true;
+			if (++breadFailures >= 3) chatMessage(client, "Could not bake bread (need a crafting table or planks).");
+		}
+		int stock = foodStock(client);
+		if (stock >= foodTaskTarget) {
+			if (cookFurnace == null && rawCookableCount(client) > 0 && cookFailures < 3 && startCooking(client)) return true;
+			stopFoodTask(client, "Food task complete: " + stock + " food in inventory"
+					+ (cookFurnace != null ? ", the rest is cooking in the furnace." : "."));
+			return false;
+		}
+		// หาไม่เจอนาน 60 วินาที: เลิกก่อน แล้วค่อยลองใหม่อีก 2 นาที (ไม่เดินวนหาไปตลอด)
+		if (targetAnimal == null && targetForage == null && ++foodSearchTicks > 1200) {
+			foodAutoRetryTick = runTicks + 2400;
+			stopFoodTask(client, "Could not find food by " + foodSource.id()
+					+ " for 60 seconds. Try another source with /autobot food source <hunt|fruit|farm>.");
+			return false;
+		}
+		switch (foodSource) {
+			case HUNT -> huntStep(client);
+			case FRUIT -> forageStep(client);
+			case FARM -> farmStep(client);
+		}
+		return true;
+	}
+
+	// ---- ล่าสัตว์ ----
+
+	private static void huntStep(Minecraft client) {
+		var player = client.player;
+		if (targetAnimal == null || !targetAnimal.isAlive()) {
+			targetAnimal = findHuntTarget(client);
+			huntTicks = 0;
+			if (targetAnimal == null) {
+				oreNotice(client, "No animals to hunt nearby. Exploring to find some.");
+				player.setXRot(0.0F);
+				exploreForward(client);
+				return;
+			}
+			foodSearchTicks = 0;
+		}
+		if (++huntTicks > 600) {
+			ignoredAnimals.add(targetAnimal.getId());
+			targetAnimal = null;
+			clearPath();
+			return;
+		}
+		double dx = targetAnimal.getX() - player.getX();
+		double dz = targetAnimal.getZ() - player.getZ();
+		double distance = player.distanceTo(targetAnimal);
+		if (distance > 2.8) {
+			// มองเห็นและอยู่ใกล้: วิ่งตรงเข้าไป (สัตว์วิ่งหนีตลอด คำนวณ A* ใหม่ทุก tick จะหนักเกินไป)
+			if (distance < 10.0 && player.hasLineOfSight(targetAnimal)) {
+				clearPath();
+				moveToward(client, dx, dz);
+			} else if (navigateToInteraction(client, targetAnimal.blockPosition(), 2.5) != NavigationResult.MOVING) {
+				moveToward(client, dx, dz);
+			}
+			return;
+		}
+		faceEntity(player, targetAnimal);
+		client.options.keyUp.setDown(false);
+		client.options.keySprint.setDown(false);
+		client.options.keyJump.setDown(false);
+		client.options.keyAttack.setDown(false);
+		selectWeapon(client);
+		if (player.getAttackStrengthScale(0.5F) >= 0.9F) {
+			client.gameMode.attack(player, targetAnimal);
+			player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
+		}
+	}
+
+	/** สัตว์ตัวโตที่ใกล้ที่สุด: ไม่ล่าลูกสัตว์ สัตว์ที่มีชื่อ/ผูกเชือก และเหลือพ่อแม่พันธุ์ไว้ชนิดละ 2 ตัว */
+	private static LivingEntity findHuntTarget(Minecraft client) {
+		var player = client.player;
+		List<LivingEntity> animals = client.level.getEntitiesOfClass(LivingEntity.class,
+				player.getBoundingBox().inflate(32.0),
+				entity -> entity.isAlive() && FoodCatalog.isHuntable(entityPath(entity)));
+		LivingEntity best = null;
+		double bestDistance = Double.MAX_VALUE;
+		for (LivingEntity animal : animals) {
+			if (animal.isBaby() || animal.hasCustomName() || ignoredAnimals.contains(animal.getId())) continue;
+			if (animal instanceof net.minecraft.world.entity.Leashable leashable && leashable.isLeashed()) continue;
+			long adults = animals.stream().filter(other -> other.getType() == animal.getType() && !other.isBaby()).count();
+			if (adults <= 2) continue;
+			double distance = animal.distanceToSqr(player);
+			if (distance < bestDistance) {
+				best = animal;
+				bestDistance = distance;
+			}
+		}
+		return best;
+	}
+
+	private static String entityPath(LivingEntity entity) {
+		return BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).getPath();
+	}
+
+	/** ดาบก่อน แล้วขวาน ถ้าไม่มีหรือใกล้พังให้ใช้มือเปล่า */
+	private static void selectWeapon(Minecraft client) {
+		var player = client.player;
+		for (String tool : new String[]{"sword", "axe"}) {
+			int slot = InventoryManager.findBestToolSlot(player, tool);
+			if (slot >= 0 && !InventoryManager.isAlmostBroken(player.getInventory().getItem(slot))) {
+				player.getInventory().setSelectedSlot(slot);
+				return;
+			}
+		}
+		selectHandSlot(client);
+	}
+
+	// ---- เก็บผลไม้/พืชป่า ----
+
+	private static void forageStep(Minecraft client) {
+		var level = client.level;
+		if (targetForage != null && !isForageReady(level, targetForage)) {
+			targetForage = null;
+			foodScanCooldown = 0; // เก็บเสร็จ: สแกนหาต้นถัดไปทันที
+			client.options.keyAttack.setDown(false);
+		}
+		if (targetForage == null) {
+			if (foodScanCooldown-- <= 0) {
+				foodScanCooldown = 20;
+				targetForage = findBlockNearby(client, 16, 6, pos -> isForageReady(level, pos));
+				forageTicks = 0;
+			}
+			if (targetForage == null) {
+				oreNotice(client, "No ripe berries, glow berries or melons nearby. Exploring.");
+				client.player.setXRot(0.0F);
+				exploreForward(client);
+				return;
+			}
+			foodSearchTicks = 0;
+		}
+		if (++forageTicks > 400 || approachForage(client, targetForage)) {
+			if (forageTicks > 400) giveUpForage();
+			return;
+		}
+		String path = blockPath(level, targetForage);
+		faceBlock(client, targetForage);
+		client.options.keyUp.setDown(false);
+		client.options.keySprint.setDown(false);
+		if (path.equals("melon")) {
+			// แตงโมทุบแล้วได้ชิ้นแตงโม (ใช้ขวานเร็วกว่า ถ้าไม่มีก็มือเปล่า)
+			selectToolForBlock(client, level.getBlockState(targetForage));
+			client.options.keyAttack.setDown(true);
+		} else {
+			// เบอร์รี่: คลิกขวาที่พุ่มเพื่อเก็บ พุ่มจะโตใหม่ได้อีก (ไม่ต้องทุบทิ้ง)
+			client.options.keyAttack.setDown(false);
+			selectHandSlot(client);
+			if (forageUseCooldown-- <= 0) {
+				forageUseCooldown = 5;
+				useBlock(client, targetForage);
+			}
+		}
+	}
+
+	private static boolean isForageReady(net.minecraft.client.multiplayer.ClientLevel level, BlockPos pos) {
+		if (ignoredForage.contains(pos)) return false;
+		BlockState state = level.getBlockState(pos);
+		String path = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+		return switch (path) {
+			case "sweet_berry_bush" -> intProperty(state, "age") >= 2;
+			case "cave_vines", "cave_vines_plant" -> booleanProperty(state, "berries");
+			case "melon" -> true;
+			default -> false;
+		};
+	}
+
+	// ---- เก็บเกี่ยวฟาร์ม ----
+
+	private static void farmStep(Minecraft client) {
+		var level = client.level;
+		if (tryReplantCrop(client)) return;
+		if (targetForage != null && !isMatureCrop(level, targetForage)) {
+			targetForage = null;
+			foodScanCooldown = 0;
+			client.options.keyAttack.setDown(false);
+		}
+		if (targetForage == null) {
+			if (foodScanCooldown-- <= 0) {
+				foodScanCooldown = 20;
+				targetForage = findBlockNearby(client, 16, 4, pos -> isMatureCrop(level, pos));
+				forageTicks = 0;
+				if (targetForage != null) {
+					// จำแปลงไว้ปลูกคืนหลังเก็บเกี่ยว
+					harvestedCrops.put(targetForage.immutable(), FoodCatalog.seedFor(blockPath(level, targetForage)));
+				}
+			}
+			if (targetForage == null) {
+				boolean farmNearby = findBlockNearby(client, 16, 4, pos -> FoodCatalog.isCrop(blockPath(level, pos))) != null;
+				foodAutoRetryTick = runTicks + 2400;
+				stopFoodTask(client, farmNearby
+						? "Crops are not ripe yet. I will check the farm again later."
+						: "No farm within 16 blocks. Plant wheat, carrots, potatoes or beetroot on farmland first.");
+				return;
+			}
+			foodSearchTicks = 0;
+		}
+		if (++forageTicks > 400 || approachForage(client, targetForage)) {
+			if (forageTicks > 400) giveUpForage();
+			return;
+		}
+		faceBlock(client, targetForage);
+		client.options.keyUp.setDown(false);
+		client.options.keySprint.setDown(false);
+		client.options.keyJump.setDown(false); // ห้ามกระโดดในฟาร์ม: ตกลงบนดินไถจะเหยียบแปลงพัง
+		selectHandSlot(client);
+		client.options.keyAttack.setDown(true); // พืชที่โตเต็มที่แตกในครั้งเดียว
+	}
+
+	private static boolean isMatureCrop(net.minecraft.client.multiplayer.ClientLevel level, BlockPos pos) {
+		if (ignoredForage.contains(pos)) return false;
+		BlockState state = level.getBlockState(pos);
+		if (!FoodCatalog.isCrop(BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath())) return false;
+		int age = intProperty(state, "age");
+		return age >= 0 && age == maxIntProperty(state, "age");
+	}
+
+	/** แปลงที่เก็บเกี่ยวแล้วและมีเมล็ด: ปลูกคืน (คลิกขวาด้วยเมล็ดบนดินไถ) */
+	private static boolean tryReplantCrop(Minecraft client) {
+		var level = client.level;
+		var player = client.player;
+		for (var entry : new ArrayList<>(harvestedCrops.entrySet())) {
+			BlockPos crop = entry.getKey();
+			String seed = entry.getValue();
+			if (crop.equals(targetForage)) continue; // ยังเก็บเกี่ยวไม่เสร็จ
+			if (seed == null || !blockPath(level, crop.below()).equals("farmland")
+					|| FoodCatalog.isCrop(blockPath(level, crop))) {
+				harvestedCrops.remove(crop); // ดินไถหาย หรือมีพืชปลูกอยู่แล้ว
+				continue;
+			}
+			if (!level.getBlockState(crop).isAir() || countItemPath(client, seed) == 0
+					|| crop.distSqr(player.blockPosition()) > 24 * 24) continue;
+			double dx = crop.getX() + 0.5 - player.getX();
+			double dy = crop.getY() - player.getEyeY();
+			double dz = crop.getZ() + 0.5 - player.getZ();
+			if (Math.sqrt(dx * dx + dy * dy + dz * dz) > 4.0) {
+				NavigationResult route = navigateToInteraction(client, crop, 3.5);
+				if (route == NavigationResult.MOVING) return true;
+				if (route == NavigationResult.NO_PATH) {
+					harvestedCrops.remove(crop);
+					continue;
+				}
+			}
+			int slot = BlockPlacer.prepareHotbar(client, stack -> BlockPlacer.pathOf(stack).equals(seed));
+			if (slot < 0) continue;
+			stopInputs(client);
+			facePosition(player, dx, dy, dz);
+			BlockPlacer.placeOnTop(client, slot, crop.below());
+			harvestedCrops.remove(crop);
+			return true;
+		}
+		return false;
+	}
+
+	// ---- เตาเผา ----
+
+	/** หาเตา (หรือวาง/คราฟต์เตาใหม่) แล้วใส่ของดิบเผา คืน true ถ้า tick นี้ยังทำอยู่ */
+	private static boolean startCooking(Minecraft client) {
+		if (!hasFuel(client)) {
+			cookFailures = 3;
+			chatMessage(client, "No fuel for the furnace (coal, charcoal, planks or logs). Keeping the raw food.");
+			return false;
+		}
+		BlockPos furnace = findBlockNearby(client, 10, 4, pos -> isFurnace(client.level, pos));
+		if (furnace == null) {
+			if (countItemPath(client, "furnace") > 0) {
+				if (placeFurnaceNearby(client)) return true;
+				cookFailures++;
+				return false;
+			}
+			// เช็กหินก่อน ไม่งั้นระบบคราฟต์จะเสียไม้ไปทำโต๊ะคราฟต์ก่อนแล้วค่อยรู้ว่าหินไม่พอ
+			boolean hasStone = false;
+			for (String stone : new String[]{"cobblestone", "cobbled_deepslate", "blackstone"}) {
+				for (int slot = 0; slot < 36; slot++) {
+					ItemStack stack = client.player.getInventory().getItem(slot);
+					if (BlockPlacer.pathOf(stack).equals(stone) && stack.getCount() >= 8) hasStone = true;
+				}
+			}
+			CraftingManager.CraftingStatus status = hasStone
+					? craftAtTable(client, "furnace", false) : CraftingManager.CraftingStatus.NO_MATERIALS;
+			if (status == CraftingManager.CraftingStatus.WORKING) return true;
+			if (++cookFailures == 1) {
+				chatMessage(client, "No furnace nearby, and crafting one needs 8 cobblestone in one stack. Keeping the raw food.");
+			}
+			return false;
+		}
+		return useFurnace(client, furnace);
+	}
+
+	private static boolean tendFurnace(Minecraft client) {
+		if (!isFurnace(client.level, cookFurnace) || cookFurnace.distSqr(client.player.blockPosition()) > 64 * 64) {
+			chatMessage(client, "Lost track of the furnace; the cooked food is still inside at " + cookFurnace.toShortString() + ".");
+			cookFurnace = null;
+			return false;
+		}
+		return useFurnace(client, cookFurnace);
+	}
+
+	private static boolean useFurnace(Minecraft client, BlockPos furnace) {
+		var player = client.player;
+		double dx = furnace.getX() + 0.5 - player.getX();
+		double dy = furnace.getY() + 0.5 - player.getEyeY();
+		double dz = furnace.getZ() + 0.5 - player.getZ();
+		double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (distance > 4.0 && !CookingManager.isBusy()) {
+			NavigationResult route = navigateToInteraction(client, furnace, 3.5);
+			if (route == NavigationResult.MOVING) return true;
+			if (distance > 4.5) {
+				if (++cookFailures >= 3) {
+					chatMessage(client, "Cannot reach the furnace at " + furnace.toShortString() + ".");
+					cookFurnace = null;
+				}
+				return false;
+			}
+		}
+		stopInputs(client);
+		facePosition(player, dx, dy, dz);
+		CookingManager.CookStatus status = CookingManager.tick(client, furnace);
+		switch (status) {
+			case WORKING -> {
+				return true;
+			}
+			case LOADED -> {
+				int items = CookingManager.lastLoadedCount();
+				cookFurnace = furnace.immutable();
+				cookReadyTick = runTicks + CookingManager.cookTicksFor(items);
+				chatMessage(client, "Cooking " + items + " raw food in the furnace. I will collect it in about "
+						+ CookingManager.cookTicksFor(items) / 20 + " seconds.");
+				return false;
+			}
+			case DONE -> {
+				cookFurnace = null;
+				chatMessage(client, "Collected the cooked food from the furnace.");
+				return false;
+			}
+			default -> {
+				cookFailures++;
+				chatMessage(client, "Furnace problem: " + CookingManager.failureReason() + ".");
+				if (CookingManager.failureReason() != null && CookingManager.failureReason().startsWith("no fuel")) cookFailures = 3;
+				cookFurnace = null;
+				return false;
+			}
+		}
+	}
+
+	private static boolean hasFuel(Minecraft client) {
+		return BlockPlacer.count(client.player.getInventory(), stack -> FoodCatalog.smeltsPerFuel(
+				BlockPlacer.pathOf(stack), stack.is(ItemTags.PLANKS), stack.is(ItemTags.LOGS)) > 0) > 0;
+	}
+
+	private static boolean isFurnace(net.minecraft.client.multiplayer.ClientLevel level, BlockPos pos) {
+		String path = blockPath(level, pos);
+		return path.equals("furnace") || path.equals("smoker");
+	}
+
+	/** วางเตาเผาจากกระเป๋าลงบนพื้นข้างตัว */
+	private static boolean placeFurnaceNearby(Minecraft client) {
+		var level = client.level;
+		BlockPos feet = standingCell(client);
+		for (Direction direction : new Direction[]{Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST}) {
+			BlockPos ground = feet.relative(direction).below();
+			BlockPos spot = ground.above();
+			if (isEmptyCollision(level, ground) || isTallCollision(level, ground) || !isEmptyCollision(level, spot)
+					|| !level.getFluidState(spot).isEmpty()) continue;
+			int slot = BlockPlacer.prepareHotbar(client, stack -> BlockPlacer.pathOf(stack).equals("furnace"));
+			if (slot < 0) return false;
+			facePosition(client.player, spot.getX() + 0.5 - client.player.getX(), spot.getY() - client.player.getEyeY(),
+					spot.getZ() + 0.5 - client.player.getZ());
+			if (BlockPlacer.placeOnTop(client, slot, ground)) {
+				chatMessage(client, "Placed a furnace for cooking.");
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// ---- ตัวช่วยร่วม ----
+
+	/** เดินเข้าไปให้อยู่ในระยะเอื้อม คืน true ถ้ายังเดินอยู่ (หรือไปไม่ได้แล้วเลิกเป้าหมายนี้) */
+	private static boolean approachForage(Minecraft client, BlockPos pos) {
+		var player = client.player;
+		double dx = pos.getX() + 0.5 - player.getX();
+		double dy = pos.getY() + 0.5 - player.getEyeY();
+		double dz = pos.getZ() + 0.5 - player.getZ();
+		double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (distance <= 4.0) return false;
+		NavigationResult route = navigateToInteraction(client, pos, 3.5);
+		if (route == NavigationResult.MOVING) return true;
+		if (distance > 4.5) {
+			giveUpForage();
+			return true;
+		}
+		return false;
+	}
+
+	private static void giveUpForage() {
+		if (targetForage != null) ignoredForage.add(targetForage);
+		targetForage = null;
+		forageTicks = 0;
+		clearPath();
+	}
+
+	private static BlockPos findBlockNearby(Minecraft client, int radius, int vertical,
+			java.util.function.Predicate<BlockPos> wanted) {
+		BlockPos origin = client.player.blockPosition();
+		BlockPos best = null;
+		double bestDistance = Double.MAX_VALUE;
+		for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-radius, -vertical, -radius),
+				origin.offset(radius, vertical, radius))) {
+			double distance = pos.distSqr(origin);
+			if (distance >= bestDistance || !wanted.test(pos)) continue;
+			best = pos.immutable();
+			bestDistance = distance;
+		}
+		return best;
+	}
+
+	private static String blockPath(net.minecraft.client.multiplayer.ClientLevel level, BlockPos pos) {
+		return BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).getPath();
+	}
+
+	private static void faceBlock(Minecraft client, BlockPos pos) {
+		var player = client.player;
+		facePosition(player, pos.getX() + 0.5 - player.getX(), pos.getY() + 0.5 - player.getEyeY(),
+				pos.getZ() + 0.5 - player.getZ());
+	}
+
+	/** คลิกขวาที่บล็อก (เก็บเบอร์รี่ เปิดเตา ฯลฯ) */
+	private static void useBlock(Minecraft client, BlockPos pos) {
+		BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false);
+		client.gameMode.useItemOn(client.player, InteractionHand.MAIN_HAND, hit);
+		client.player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
+	}
+
+	/** อ่านค่า property ตัวเลขของบล็อกตามชื่อ เช่น "age" (คืน -1 ถ้าไม่มี) */
+	private static int intProperty(BlockState state, String name) {
+		for (var property : state.getProperties()) {
+			if (property.getName().equals(name) && state.getValue(property) instanceof Integer value) return value;
+		}
+		return -1;
+	}
+
+	private static int maxIntProperty(BlockState state, String name) {
+		for (var property : state.getProperties()) {
+			if (!property.getName().equals(name)) continue;
+			int max = -1;
+			for (Object value : property.getPossibleValues()) {
+				if (value instanceof Integer number) max = Math.max(max, number);
+			}
+			return max;
+		}
+		return -1;
+	}
+
+	private static boolean booleanProperty(BlockState state, String name) {
+		for (var property : state.getProperties()) {
+			if (property.getName().equals(name) && state.getValue(property) instanceof Boolean value) return value;
+		}
+		return false;
+	}
+
+	// ===================== มือเปล่า: ทุบได้ทุกบล็อกเมื่อไม่มี/เครื่องมือใกล้พัง =====================
+
+	/**
+	 * "มือเปล่า": เลือกช่อง hotbar ที่ว่าง หรือถือของที่ไม่ใช่เครื่องมือ
+	 * ตีแรงเท่ามือเปล่า ทุบได้ทุกบล็อก (ยกเว้น bedrock) และไม่ทำให้เครื่องมือที่ใกล้พังหายไป
+	 */
+	private static void selectHandSlot(Minecraft client) {
+		var inventory = client.player.getInventory();
+		int fallback = -1;
+		for (int slot = 0; slot < 9; slot++) {
+			ItemStack stack = inventory.getItem(slot);
+			if (stack.isEmpty()) {
+				inventory.setSelectedSlot(slot);
+				return;
+			}
+			if (fallback < 0 && stack.getMaxDamage() == 0 && stack.get(DataComponents.FOOD) == null) fallback = slot;
+		}
+		if (fallback >= 0) inventory.setSelectedSlot(fallback);
+	}
+
+	/** เลือกเครื่องมือที่เหมาะกับบล็อก ถ้าไม่มีหรือใกล้พังให้ใช้มือเปล่า */
+	private static void selectToolForBlock(Minecraft client, BlockState state) {
+		var player = client.player;
+		if (state.is(BlockTags.MINEABLE_WITH_PICKAXE)) {
+			if (!selectBestPickaxe(client, 0)) selectHandSlot(client);
+			return;
+		}
+		String tool = state.is(BlockTags.MINEABLE_WITH_SHOVEL) ? "shovel"
+				: state.is(BlockTags.MINEABLE_WITH_AXE) ? "axe" : null;
+		if (tool != null) {
+			int slot = InventoryManager.findBestToolSlot(player, tool);
+			if (slot >= 0 && !InventoryManager.isAlmostBroken(player.getInventory().getItem(slot))) {
+				player.getInventory().setSelectedSlot(slot);
+				return;
+			}
+		}
+		selectHandSlot(client);
+	}
+
+	/** บล็อกข้างหน้าที่ทุบออกได้เพื่อหนีจากจุดที่ติด (ไม่ทุบ bedrock, ของที่เก็บของไว้, หรือบล็อกที่ติดลาวา/น้ำ) */
+	private static BlockPos findBreakableBlocker(Minecraft client) {
+		var level = client.level;
+		BlockPos feet = standingCell(client);
+		BlockPos ahead = feet.relative(client.player.getDirection());
+		for (BlockPos pos : new BlockPos[]{ahead.above(), ahead}) {
+			if (isEmptyCollision(level, pos)) continue;
+			BlockState state = level.getBlockState(pos);
+			if (state.getDestroySpeed(level, pos) < 0 || state.hasBlockEntity() || !isSafeToBreak(level, pos)) continue;
+			return pos.immutable();
+		}
+		return null;
 	}
 
 	// ===================== ขุดแร่ตามคำสั่ง (/autobot ore) =====================
@@ -878,7 +1604,7 @@ public class TemplateModClient implements ClientModInitializer {
 			ItemStack stack = inventory.getItem(slot);
 			int pickaxeLevel = OreCatalog.pickaxeLevel(BlockPlacer.pathOf(stack));
 			double durability = InventoryManager.remainingDurability(stack);
-			if (stack.isEmpty() || pickaxeLevel < minLevel || durability < 0.05) continue;
+			if (stack.isEmpty() || pickaxeLevel < minLevel || durability < 0.05 || InventoryManager.isAlmostBroken(stack)) continue;
 			double score = pickaxeLevel * 10 + durability;
 			if (score > bestScore) {
 				bestScore = score;
@@ -1095,12 +1821,7 @@ public class TemplateModClient implements ClientModInitializer {
 		}
 		facePosition(player, block.getX() + 0.5 - player.getX(), block.getY() + 0.5 - player.getEyeY(),
 				block.getZ() + 0.5 - player.getZ());
-		BlockState state = client.level.getBlockState(block);
-		int slot = -1;
-		if (state.is(BlockTags.MINEABLE_WITH_SHOVEL)) slot = InventoryManager.findBestToolSlot(player, "shovel");
-		else if (state.is(BlockTags.MINEABLE_WITH_AXE)) slot = InventoryManager.findBestToolSlot(player, "axe");
-		if (slot >= 0) player.getInventory().setSelectedSlot(slot);
-		else selectBestPickaxe(client, 0);
+		selectToolForBlock(client, client.level.getBlockState(block));
 		client.options.keyUp.setDown(false);
 		client.options.keySprint.setDown(false);
 		client.options.keyJump.setDown(false);
@@ -1341,18 +2062,23 @@ public class TemplateModClient implements ClientModInitializer {
 		}
 
 		int foodSlot = findBestFoodSlot(player);
+		if (foodSlot >= 9) {
+			// อาหารอยู่ในกระเป๋าด้านใน: สลับขึ้น hotbar ก่อนกิน
+			String foodPath = BlockPlacer.pathOf(player.getInventory().getItem(foodSlot));
+			foodSlot = BlockPlacer.prepareHotbar(client, stack -> BlockPlacer.pathOf(stack).equals(foodPath));
+		}
 		if (foodSlot < 0) {
 			stopEating(client, true);
 			if (food <= 6) {
 				if (foodNoticeCooldown-- <= 0) {
 					foodNoticeCooldown = 100;
-					chatMessage(client, "Food is critical but no safe food is in the hotbar; continuing until you stop it.");
+					chatMessage(client, "Food is critical and I have no safe food; continuing until you stop it.");
 				}
 				return false;
 			}
 			if (foodNoticeCooldown-- <= 0) {
 				foodNoticeCooldown = 100;
-				chatMessage(client, "Food is low. Put edible food in the hotbar so I can eat.");
+				chatMessage(client, "Food is low and I have no safe food. Use /autobot food <amount> or give me food.");
 			}
 			return false;
 		}
@@ -1372,13 +2098,13 @@ public class TemplateModClient implements ClientModInitializer {
 		int bestSlot = -1;
 		int bestScore = Integer.MIN_VALUE;
 		var inventory = player.getInventory();
-		for (int slot = 0; slot < 9; slot++) {
+		// ค้นทั้งกระเป๋า (0-35) และเลือกของที่อิ่มที่สุดก่อน; ไก่ดิบ/เนื้อเน่า ฯลฯ ไม่กิน (FoodCatalog.isSafeToEat)
+		for (int slot = 0; slot < 36; slot++) {
 			ItemStack stack = inventory.getItem(slot);
 			if (stack.isEmpty() || stack.get(DataComponents.FOOD) == null) continue;
 			String path = BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
-			if (path.equals("rotten_flesh") || path.equals("spider_eye") || path.equals("poisonous_potato")
-					|| path.equals("pufferfish") || path.equals("raw_chicken")) continue;
-			int score = path.startsWith("cooked_") || path.equals("bread") || path.equals("baked_potato") ? 100 : 50;
+			if (!FoodCatalog.isSafeToEat(path)) continue;
+			int score = FoodCatalog.eatPriority(path) + (slot < 9 ? 1 : 0);
 			if (stack.getCount() > 1) score += 1;
 			if (score > bestScore) {
 				bestScore = score;
@@ -1459,6 +2185,7 @@ public class TemplateModClient implements ClientModInitializer {
 				player.getBoundingBox().inflate(16.0),
 				item -> item.isAlive() && !ignoredItems.contains(item.getId())
 						&& (ResourcePlanner.isWantedItem(item)
+								|| FoodCatalog.isFoodRelated(BlockPlacer.pathOf(item.getItem()))
 								|| (wantsScaffold && BlockPlacer.isScaffold(item.getItem())))
 						&& InventoryManager.canStore(player, item.getItem())
 		).stream()
@@ -1885,8 +2612,7 @@ public class TemplateModClient implements ClientModInitializer {
 		double dy = scaffoldDigTarget.getY() + 0.5 - player.getEyeY();
 		double dz = scaffoldDigTarget.getZ() + 0.5 - player.getZ();
 		facePosition(player, dx, dy, dz);
-		int shovel = InventoryManager.findBestToolSlot(player, "shovel");
-		if (shovel >= 0) player.getInventory().setSelectedSlot(shovel);
+		selectToolForBlock(client, client.level.getBlockState(scaffoldDigTarget));
 		client.options.keyUp.setDown(false);
 		client.options.keySprint.setDown(false);
 		client.options.keyJump.setDown(false);
@@ -1949,10 +2675,7 @@ public class TemplateModClient implements ClientModInitializer {
 			placedScaffold.remove(below);
 			return;
 		}
-		String path = BuiltInRegistries.BLOCK.getKey(client.level.getBlockState(below).getBlock()).getPath();
-		String tool = client.level.getBlockState(below).is(BlockTags.DIRT) || path.equals("mud") ? "shovel" : "pickaxe";
-		int slot = InventoryManager.findBestToolSlot(player, tool);
-		if (slot >= 0) player.getInventory().setSelectedSlot(slot);
+		selectToolForBlock(client, client.level.getBlockState(below));
 		player.setXRot(90.0F);
 		client.options.keyAttack.setDown(true);
 	}
@@ -2130,14 +2853,17 @@ public class TemplateModClient implements ClientModInitializer {
 		}
 
 		// ระหว่างงานขุดแร่ ไม้ต้องเก็บไว้ทำ pickaxe: ไม่คราฟต์ขวาน ใช้ขวานที่มีหรือตีด้วยมือแทน
-		if (toolType.equals("axe") && oreTask != null) {
+		if (toolType.equals("axe") && (oreTask != null || foodTaskActive())) {
 			int axe = InventoryManager.findBestToolSlot(client.player, "axe");
-			if (axe >= 0) inventory.setSelectedSlot(axe);
+			if (axe >= 0 && !InventoryManager.isAlmostBroken(inventory.getItem(axe))) inventory.setSelectedSlot(axe);
+			else selectHandSlot(client);
 			return true;
 		}
 		CraftingManager.CraftingStatus crafting = craftTool(client, toolType);
 		if (crafting == CraftingManager.CraftingStatus.WORKING) return false;
 		int fallbackSlot = InventoryManager.findBestToolSlot(client.player, toolType);
+		// เหลือใช้ได้ไม่เกิน 3 ครั้ง: เก็บไว้ไม่ให้พัง แล้วใช้มือเปล่าแทน (แร่ยังต้องใช้ pickaxe จึงไม่ใช้มือ)
+		if (fallbackSlot >= 0 && InventoryManager.isAlmostBroken(inventory.getItem(fallbackSlot))) fallbackSlot = -1;
 		if (fallbackSlot >= 0) {
 			if (crafting == CraftingManager.CraftingStatus.NO_MATERIALS
 					&& InventoryManager.remainingDurability(inventory.getItem(fallbackSlot)) < 0.12
@@ -2148,8 +2874,11 @@ public class TemplateModClient implements ClientModInitializer {
 			inventory.setSelectedSlot(fallbackSlot);
 			return true;
 		}
-		// ท่อนไม้ตีด้วยมือเปล่าได้ ถ้ายังไม่มีขวานก็ตีไปก่อน แล้วค่อยคราฟต์ขวานเมื่อมีไม้พอ
-		if (toolType.equals("axe")) return true;
+		// ท่อนไม้/ดินตีด้วยมือเปล่าได้ ถ้ายังไม่มีเครื่องมือก็ตีไปก่อน แล้วค่อยคราฟต์เมื่อมีไม้พอ
+		if (toolType.equals("axe") || toolType.equals("shovel")) {
+			selectHandSlot(client);
+			return true;
+		}
 		if (toolNoticeCooldown-- <= 0) {
 			toolNoticeCooldown = 100;
 			chatMessage(client, "No " + toolType + " is available; place a crafting table nearby and gather materials.");
@@ -2162,6 +2891,11 @@ public class TemplateModClient implements ClientModInitializer {
 	 * @return WORKING ถ้ายังเดิน/คราฟต์อยู่, NO_MATERIALS/NO_TABLE ถ้าทำไม่ได้
 	 */
 	private static CraftingManager.CraftingStatus craftTool(Minecraft client, String toolType) {
+		return craftAtTable(client, toolType, true);
+	}
+
+	/** @param isTool true = เครื่องมือ (ต้องใช้ stick), false = ของทั่วไป เช่น "furnace", "bread" */
+	private static CraftingManager.CraftingStatus craftAtTable(Minecraft client, String toolType, boolean isTool) {
 		BlockPos table = CraftingManager.isWorkingOn(toolType)
 				? null
 				: CraftingManager.findNearbyCraftingTable(client.level, client.player.blockPosition(), 16);
@@ -2169,7 +2903,9 @@ public class TemplateModClient implements ClientModInitializer {
 			NavigationResult route = navigateToInteraction(client, table, 3.5);
 			if (route == NavigationResult.MOVING) return CraftingManager.CraftingStatus.WORKING;
 		}
-		CraftingManager.CraftingStatus crafting = CraftingManager.ensureTool(client, toolType, table);
+		CraftingManager.CraftingStatus crafting = isTool
+				? CraftingManager.ensureTool(client, toolType, table)
+				: CraftingManager.ensureItem(client, toolType, table);
 		if (crafting == CraftingManager.CraftingStatus.WORKING) {
 			stopInputs(client);
 			return crafting;
@@ -2227,6 +2963,9 @@ public class TemplateModClient implements ClientModInitializer {
 		stuckAnchor = null;
 		resetMineState();
 		targetOre = null;
+		resetFoodSearch();
+		unstuckDigTarget = null;
+		CookingManager.reset();
 		CraftingManager.cancel(client);
 		if (!deathRecoveryPending) {
 			RL_EPISODE.addReward(RewardConfig.defaults().deathPenalty());

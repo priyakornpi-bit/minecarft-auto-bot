@@ -68,6 +68,11 @@ public final class InventoryManager {
 		return bestSlot;
 	}
 
+	/** เครื่องมือเหลือใช้ได้ไม่เกิน 3 ครั้ง: เลิกใช้แล้วตีด้วยมือแทน จะได้ไม่พังหายไป */
+	public static boolean isAlmostBroken(ItemStack stack) {
+		return stack.getMaxDamage() > 0 && stack.getMaxDamage() - stack.getDamageValue() <= 3;
+	}
+
 	public static double remainingDurability(ItemStack stack) {
 		int maximum = stack.getMaxDamage();
 		if (maximum <= 0) return 1.0;

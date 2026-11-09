@@ -1,6 +1,7 @@
 package com.example.client.planning;
 
 import java.util.List;
+import java.util.function.Function;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
@@ -39,6 +40,10 @@ public final class CraftingManager {
 	private static int tablePlacementWait;
 	private static int previousSelectedSlot = -1;
 	private static int waitTicks;
+	/** true = กำลังคราฟต์เครื่องมือ (ต้องใช้ stick และย้ายขึ้น hotbar), false = ของทั่วไป เช่น เตาเผา ขนมปัง */
+	private static boolean craftingTool;
+	/** จำนวนของที่ต้องการในกระเป๋าก่อนคราฟต์ ใช้ยืนยันว่าคราฟต์สำเร็จจริง */
+	private static int outputBaseline;
 
 	private CraftingManager() {
 	}
@@ -64,6 +69,38 @@ public final class CraftingManager {
 
 	/** ขอสั่งทำเครื่องมือ หากไม่มีวัสดุหรือโต๊ะจะคืนสถานะโดยไม่แก้ inventory */
 	public static CraftingStatus ensureTool(Minecraft client, String toolType, BlockPos table) {
+		return ensureCrafted(client, toolType, table, true, inventory -> chooseRecipe(inventory, toolType));
+	}
+
+	/**
+	 * คราฟต์ของทั่วไปบนโต๊ะคราฟต์ (ไม่ต้องใช้ stick):
+	 * "furnace" = หิน 8 ก้อนรอบช่องกลาง, "bread" = ข้าวสาลี 3 ต้นแถวกลาง
+	 */
+	public static CraftingStatus ensureItem(Minecraft client, String itemKey, BlockPos table) {
+		return ensureCrafted(client, itemKey, table, false, inventory -> simpleRecipe(inventory, itemKey));
+	}
+
+	private static ToolRecipe simpleRecipe(Inventory inventory, String itemKey) {
+		if (itemKey.equals("furnace")) {
+			for (String stone : new String[]{"cobblestone", "cobbled_deepslate", "blackstone"}) {
+				int index = findInventoryIndex(inventory, stone, 8);
+				if (index >= 0) return new ToolRecipe(index, -1, new int[]{0, 1, 2, 3, 5, 6, 7, 8}, new int[0], itemNamed("furnace"));
+			}
+			return null;
+		}
+		if (itemKey.equals("bread")) {
+			int index = findInventoryIndex(inventory, "wheat", 3);
+			return index < 0 ? null : new ToolRecipe(index, -1, new int[]{3, 4, 5}, new int[0], itemNamed("bread"));
+		}
+		return null;
+	}
+
+	private static Item itemNamed(String path) {
+		return BuiltInRegistries.ITEM.getOptional(Identifier.fromNamespaceAndPath("minecraft", path)).orElse(null);
+	}
+
+	private static CraftingStatus ensureCrafted(Minecraft client, String toolType, BlockPos table, boolean needsSticks,
+			Function<Inventory, ToolRecipe> chooser) {
 		if (client.player == null || client.gameMode == null) return CraftingStatus.UNAVAILABLE;
 		if ((phase != CraftingPhase.IDLE || prepJob != null || tablePlacement != null)
 				&& !toolType.equals(requestedTool)) reset();
@@ -97,7 +134,7 @@ public final class CraftingManager {
 				}
 				return CraftingStatus.NO_MATERIALS;
 			}
-			if (countItem(client.player.getInventory(), "stick") < 2) {
+			if (needsSticks && countItem(client.player.getInventory(), "stick") < 2) {
 				if (countTag(client.player.getInventory(), ItemTags.PLANKS) >= 2) {
 					return startPreparation(client, PrepTask.CRAFT_STICKS);
 				}
@@ -106,14 +143,17 @@ public final class CraftingManager {
 				}
 				return CraftingStatus.NO_MATERIALS;
 			}
-			recipe = chooseRecipe(client.player.getInventory(), toolType);
-			if (recipe == null) {
-				if (findLogInventoryIndex(client.player.getInventory()) >= 0) {
+			recipe = chooser.apply(client.player.getInventory());
+			if (recipe == null || recipe.output() == null) {
+				recipe = null;
+				if (needsSticks && findLogInventoryIndex(client.player.getInventory()) >= 0) {
 					return startPreparation(client, PrepTask.CRAFT_PLANKS);
 				}
 				return CraftingStatus.NO_MATERIALS;
 			}
 			requestedTool = toolType;
+			craftingTool = needsSticks;
+			outputBaseline = countOutput(client.player.getInventory(), recipe.output());
 			BlockHitResult hit = new BlockHitResult(
 					new Vec3(table.getX() + 0.5, table.getY() + 1.0, table.getZ() + 0.5), Direction.UP, table, false);
 			client.gameMode.useItemOn(client.player, InteractionHand.MAIN_HAND, hit);
@@ -138,6 +178,10 @@ public final class CraftingManager {
 				phase = CraftingPhase.PLACE_STICKS;
 			}
 			case PLACE_STICKS -> {
+				if (recipe.stickGridCells().length == 0) {
+					phase = CraftingPhase.TAKE_RESULT;
+					return CraftingStatus.WORKING;
+				}
 				if (!placeOneOrMore(client, menu, recipe.stickInventoryIndex(), recipe.stickGridCells())) {
 					reset();
 					return CraftingStatus.NO_MATERIALS;
@@ -156,9 +200,12 @@ public final class CraftingManager {
 				}
 			}
 			case WAIT_FOR_OUTPUT -> {
-				int toolInventoryIndex = findTool(client.player.getInventory(), toolType);
-				if (toolInventoryIndex >= 0) {
-					putToolInHotbar(client, menu, toolInventoryIndex, toolType);
+				// รอจนจำนวนของที่คราฟต์ "เพิ่มขึ้นจริง" (เดิมเช็กแค่ว่ามี pickaxe ไหม ซึ่งเจออันเก่าแล้วนึกว่าเสร็จ)
+				Inventory inventory = client.player.getInventory();
+				int outputIndex = countOutput(inventory, recipe.output()) > outputBaseline
+						? findOutputIndex(inventory, recipe.output()) : -1;
+				if (outputIndex >= 0) {
+					if (craftingTool) putToolInHotbar(client, menu, outputIndex, toolType);
 					client.setScreenAndShow(null);
 					reset();
 					return CraftingStatus.WORKING;
@@ -171,6 +218,11 @@ public final class CraftingManager {
 			case IDLE -> { }
 		}
 		return CraftingStatus.WORKING;
+	}
+
+	/** กำลังคราฟต์อะไรอยู่หรือไม่ (เครื่องมือ เตาเผา ขนมปัง แผ่นไม้ ฯลฯ) */
+	public static boolean isBusy() {
+		return phase != CraftingPhase.IDLE || prepJob != null || tablePlacement != null;
 	}
 
 	public static boolean isWorkingOn(String toolType) {
@@ -479,15 +531,21 @@ public final class CraftingManager {
 		return -1;
 	}
 
-	private static int findTool(Inventory inventory, String toolType) {
+	private static int countOutput(Inventory inventory, Item output) {
+		int total = 0;
 		for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
-			ItemStack stack = inventory.getItem(slot);
-			if (!stack.isEmpty() && BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath().endsWith("_" + toolType)) {
-				return slot;
-			}
+			if (inventory.getItem(slot).is(output)) total += inventory.getItem(slot).getCount();
+		}
+		return total;
+	}
+
+	private static int findOutputIndex(Inventory inventory, Item output) {
+		for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+			if (inventory.getItem(slot).is(output)) return slot;
 		}
 		return -1;
 	}
+
 
 	private static int findInventoryMenuSlot(List<Slot> menuSlots, Inventory inventory, int inventoryIndex) {
 		for (Slot slot : menuSlots) {
@@ -533,6 +591,8 @@ public final class CraftingManager {
 		tablePlacementWait = 0;
 		previousSelectedSlot = -1;
 		waitTicks = 0;
+		craftingTool = false;
+		outputBaseline = 0;
 	}
 
 	public enum CraftingStatus { WORKING, NO_TABLE, NO_MATERIALS, UNAVAILABLE }
