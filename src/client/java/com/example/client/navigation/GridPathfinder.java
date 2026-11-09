@@ -71,7 +71,9 @@ public final class GridPathfinder {
 			BlockPos sameLevel = current.relative(direction);
 			if (passability.canStandAt(sameLevel)) result.add(sameLevel);
 			BlockPos up = sameLevel.above();
-			if (passability.canStandAt(up) && passability.hasFloorAt(sameLevel)) result.add(up);
+			// กระโดดขึ้นต้องมีที่ว่างเหนือหัวที่ตำแหน่งปัจจุบันด้วย ไม่งั้นหัวจะชนเพดาน
+			if (passability.canStandAt(up) && passability.hasFloorAt(sameLevel)
+					&& passability.isClear(current.above(2))) result.add(up);
 			BlockPos down = sameLevel.below();
 			if (passability.canStandAt(down) && passability.hasFloorAt(down.below())) result.add(down);
 		}
@@ -109,6 +111,11 @@ public final class GridPathfinder {
 		/** รับตำแหน่งของบล็อกที่รองรับเท้า ไม่ใช่ตำแหน่งเท้าของผู้เล่น */
 		default boolean hasFloorAt(BlockPos floorPosition) {
 			return canStandAt(floorPosition);
+		}
+
+		/** ช่องนี้ไม่มีบล็อกแข็งขวาง ใช้ตรวจที่ว่างเหนือหัวก่อนกระโดด */
+		default boolean isClear(BlockPos position) {
+			return true;
 		}
 	}
 }

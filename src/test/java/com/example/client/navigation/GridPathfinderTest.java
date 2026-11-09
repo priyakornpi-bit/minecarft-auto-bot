@@ -41,4 +41,38 @@ class GridPathfinderTest {
 		assertTrue(new GridPathfinder().findPath(
 				new BlockPos(0, 0, 0), new BlockPos(2, 0, 0), passability, 100).isEmpty());
 	}
+
+	/** โลกจำลอง: ยืนที่ (0,0,0) และมีขั้นบันไดสูง 1 บล็อกที่ (1,1,0) */
+	private static GridPathfinder.Passability stepWorld(boolean ceilingAboveStart) {
+		Set<BlockPos> standable = Set.of(new BlockPos(0, 0, 0), new BlockPos(1, 1, 0));
+		return new GridPathfinder.Passability() {
+			@Override
+			public boolean canStandAt(BlockPos position) {
+				return standable.contains(position);
+			}
+
+			@Override
+			public boolean hasFloorAt(BlockPos floorPosition) {
+				return true;
+			}
+
+			@Override
+			public boolean isClear(BlockPos position) {
+				return !(ceilingAboveStart && position.equals(new BlockPos(0, 2, 0)));
+			}
+		};
+	}
+
+	@Test
+	void jumpsUpOneBlockStep() {
+		var path = new GridPathfinder().findPath(
+				new BlockPos(0, 0, 0), new BlockPos(1, 1, 0), stepWorld(false), 100);
+		assertEquals(2, path.size());
+	}
+
+	@Test
+	void doesNotJumpWhenCeilingBlocksHead() {
+		assertTrue(new GridPathfinder().findPath(
+				new BlockPos(0, 0, 0), new BlockPos(1, 1, 0), stepWorld(true), 100).isEmpty());
+	}
 }

@@ -425,7 +425,8 @@ public final class CraftingManager {
 	}
 
 	private static ToolRecipe chooseRecipe(Inventory inventory, String toolType) {
-		String[] materialIds = {"diamond", "iron_ingot", "gold_ingot", "cobblestone"};
+		// หินมาก่อนทอง: เครื่องมือทองขุดแร่เหล็กไม่ได้ (ระดับเท่าไม้) และพังเร็ว
+		String[] materialIds = {"diamond", "iron_ingot", "cobblestone", "cobbled_deepslate", "blackstone", "gold_ingot"};
 		int[] materialCounts = toolType.equals("shovel") ? new int[]{1} : new int[]{3};
 		int requiredMaterial = materialCounts[0];
 		int stickIndex = findInventoryIndex(inventory, "stick", 2);

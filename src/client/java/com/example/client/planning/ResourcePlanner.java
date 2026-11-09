@@ -27,6 +27,9 @@ public final class ResourcePlanner {
 	public static boolean isWantedItem(ItemEntity item) {
 		String path = BuiltInRegistries.ITEM.getKey(item.getItem().getItem()).getPath();
 		return (woodTarget > 0 && item.getItem().is(ItemTags.LOGS))
+				// ต้นกล้าจากใบไม้ที่ร่วง เก็บไว้ปลูกคืนตรงโคนต้นที่ตัด
+				|| item.getItem().is(ItemTags.SAPLINGS)
+				|| path.equals("mangrove_propagule")
 				|| path.endsWith("_ore")
 				|| path.startsWith("raw_")
 				|| path.equals("coal")
