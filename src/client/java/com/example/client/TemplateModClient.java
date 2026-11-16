@@ -1,5 +1,9 @@
 package com.example.client;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -11,7 +15,17 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
+
+import com.google.gson.Gson;
+import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import com.example.client.inventory.BlockPlacer;
 import com.example.client.inventory.InventoryManager;
@@ -32,40 +46,68 @@ import com.example.client.rl.RlAction;
 import com.example.client.rl.RlCommand;
 import com.example.client.rl.RlEpisode;
 import com.example.client.rl.RlState;
-import com.mojang.blaze3d.platform.InputConstants;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
-import com.mojang.brigadier.arguments.StringArgumentType;
-import com.mojang.brigadier.builder.LiteralArgumentBuilder;
-import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.minecraft.client.KeyMapping;
-import net.minecraft.client.Minecraft;
+
+// [หมวดที่ 1: ระบบตัวเกมและการควบคุมปุ่มกด]
+import net.minecraft.client.KeyMapping;                   // ตั้งค่าปุ่มลัดเปิด/ปิดบอท (, และ .)
+import net.minecraft.client.Minecraft;                    // ออบเจกต์หลักของเกมฝั่งผู้เล่น
+import net.minecraft.client.player.LocalPlayer;           // ตัวละครผู้เล่น
+import net.minecraft.client.multiplayer.ClientLevel;      // โลกฝั่งไคลเอนต์ (อ่านบล็อก/เอนทิตี)
+import net.minecraft.client.multiplayer.MultiPlayerGameMode; // สั่งขุดบล็อก / โจมตี / ใช้ไอเทม
+
+// [หมวดที่ 2: พิกัด ทิศทาง และฐานข้อมูลของเกม]
 import net.minecraft.commands.SharedSuggestionProvider;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
-import net.minecraft.core.component.DataComponents;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.network.chat.Component;
-import net.minecraft.resources.Identifier;
-import net.minecraft.tags.BlockTags;
-import net.minecraft.tags.FluidTags;
-import net.minecraft.tags.ItemTags;
-import net.minecraft.world.InteractionHand;
-import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.item.ItemEntity;
-import net.minecraft.world.entity.monster.Creeper;
-import net.minecraft.world.entity.monster.Enemy;
-import net.minecraft.world.entity.monster.warden.Warden;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.component.SwingAnimation;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
-import net.minecraft.world.phys.Vec3;
+import net.minecraft.core.BlockPos;                       // พิกัดบล็อก (X, Y, Z) สำหรับ A*
+import net.minecraft.core.Direction;                      // ทิศทาง 6 ด้าน
+import net.minecraft.core.component.DataComponents;       // อ่านคุณสมบัติพิเศษของไอเทม
+import net.minecraft.core.registries.BuiltInRegistries;   // คลังข้อมูลกลาง (ชื่อรหัสบล็อก/ไอเทม)
+
+// [หมวดที่ 3: เรขาคณิตและการคำนวณ]
+import net.minecraft.world.phys.Vec3;                     // ตำแหน่งแบบทศนิยม
+import net.minecraft.world.phys.AABB;                     // กล่องค้นหาเอนทิตีรอบตัว
+import net.minecraft.world.phys.BlockHitResult;           // ผลการชี้เป้าบล็อก
+import net.minecraft.world.phys.HitResult;                // ผลการชี้เป้าทั่วไป
+import net.minecraft.util.Mth;                            // คำนวณมุมหมุนหัว (yaw/pitch)
+
+// [หมวดที่ 4: ระบบข้อความและตัวระบุชื่อ]
+import net.minecraft.network.chat.Component;              // ข้อความแจ้งสถานะบอท
+import net.minecraft.resources.Identifier;                // Namespace ID เช่น "minecraft-auto-bot:controls"
+
+// [หมวดที่ 5: ป้ายกำกับจัดกลุ่มบล็อก ของเหลว และไอเทม]
+import net.minecraft.tags.BlockTags;                      // กลุ่มบล็อก (เช่น LOGS)
+import net.minecraft.tags.FluidTags;                      // กลุ่มของเหลว (เช่น LAVA)
+import net.minecraft.tags.ItemTags;                       // กลุ่มไอเทมในกระเป๋า
+
+// [หมวดที่ 6: ตัวละคร มอนสเตอร์ และสิ่งของในฉาก]
+import net.minecraft.world.InteractionHand;               // มือที่ใช้งาน (MAIN_HAND)
+import net.minecraft.world.entity.Entity;                 // เอนทิตีพื้นฐาน
+import net.minecraft.world.entity.EquipmentSlot;          // ช่องสวมใส่ (เกราะ/มือ)
+import net.minecraft.world.entity.LivingEntity;           // สิ่งมีชีวิต / เป้าหมายศัตรู
+import net.minecraft.world.entity.item.ItemEntity;        // ไอเทมที่ตกบนพื้น
+import net.minecraft.world.entity.monster.Creeper;        // ตรวจจับ Creeper
+import net.minecraft.world.entity.monster.Enemy;          // มอนสเตอร์ศัตรูทั้งหมด
+import net.minecraft.world.entity.monster.warden.Warden;  // ตรวจจับ Warden
+import net.minecraft.world.entity.player.Inventory;       // วนหา/สลับไอเทมใน hotbar
+
+// [หมวดที่ 7: ข้อมูลไอเทม บล็อก และสถานะบล็อก]
+import net.minecraft.world.item.Item;                     // ชนิดไอเทม
+import net.minecraft.world.item.Items;                    // ค่าคงที่ไอเทม
+import net.minecraft.world.item.ItemStack;                // ไอเทม 1 ช่อง (ชนิด, จำนวน, ความทนทาน)
+import net.minecraft.world.item.component.SwingAnimation; // แอนิเมชันแกว่งแขนตอนโจมตี
+import net.minecraft.world.level.block.Block;             // ชนิดบล็อก
+import net.minecraft.world.level.block.Blocks;            // ค่าคงที่บล็อก (LAVA, WATER)
+import net.minecraft.world.level.block.state.BlockState;  // สถานะปัจจุบันของบล็อก
+
+// [หมวดที่ 8: Fabric API]
+// [หมวดที่ 9: Java มาตรฐาน (สำหรับ A*)]
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.PriorityQueue;                           // open set ของ A*
 
 public class TemplateModClient implements ClientModInitializer {
 	private static KeyMapping toggleKey;
