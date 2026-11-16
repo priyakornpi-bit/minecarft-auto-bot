@@ -13,6 +13,7 @@ import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
+import java.util.function.Predicate;
 
 /**
  * ใช้เตาเผาผ่านเมนูจริงของเกม (เหมือนผู้เล่นคลิก) ทีละ tick:
@@ -66,6 +67,11 @@ public final class CookingManager {
 
 	/** เรียกทุก tick ตอนยืนอยู่ในระยะเอื้อมของเตา */
 	public static CookStatus tick(Minecraft client, BlockPos furnace) {
+		return tick(client, furnace, stack -> FoodCatalog.isCookable(path(stack)));
+	}
+
+	/** เรียกทุก tick โดยเลือกของดิบที่จะใส่เตาเอง เช่น raw_iron สำหรับงานขุดแร่ */
+	public static CookStatus tick(Minecraft client, BlockPos furnace, Predicate<ItemStack> input) {
 		if (client.player == null || client.gameMode == null) return CookStatus.FAILED;
 		if (phase == Phase.IDLE) {
 			BlockHitResult hit = new BlockHitResult(
@@ -92,7 +98,7 @@ public final class CookingManager {
 		int loaded = 0;
 		failureReason = null;
 		if (!menu.getSlot(INPUT_SLOT).hasItem()) {
-			int raw = findInventoryIndex(inventory, stack -> FoodCatalog.isCookable(path(stack)));
+			int raw = findInventoryIndex(inventory, input);
 			if (raw >= 0) loaded = moveWholeStack(client, menu, raw, INPUT_SLOT);
 		}
 		int toCook = menu.getSlot(INPUT_SLOT).hasItem() ? menu.getSlot(INPUT_SLOT).getItem().getCount() : 0;

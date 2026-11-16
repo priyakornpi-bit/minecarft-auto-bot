@@ -118,6 +118,9 @@ public class TemplateModClient implements ClientModInitializer {
 	private static int oreScanCooldown;
 	private static int oreMineTicks;
 	private static int upgradeFailures;
+	private static BlockPos oreSmeltFurnace;
+	private static long oreSmeltReadyTick;
+	private static int oreSmeltFailures;
 	/** ทิศที่กำลังขุดบันได/อุโมงค์ */
 	private static Direction mineDirection;
 	private static BlockPos mineLastFeet;
@@ -1182,7 +1185,7 @@ public class TemplateModClient implements ClientModInitializer {
 			chatMessage(client, "No fuel for the furnace (coal, charcoal, planks or logs). Keeping the raw food.");
 			return false;
 		}
-		BlockPos furnace = findBlockNearby(client, 10, 4, pos -> isFurnace(client.level, pos));
+		BlockPos furnace = findBlockNearby(client, 10, 4, pos -> isIronFurnace(client.level, pos));
 		if (furnace == null) {
 			if (countItemPath(client, "furnace") > 0) {
 				if (placeFurnaceNearby(client)) return true;
@@ -1272,6 +1275,10 @@ public class TemplateModClient implements ClientModInitializer {
 	private static boolean isFurnace(net.minecraft.client.multiplayer.ClientLevel level, BlockPos pos) {
 		String path = blockPath(level, pos);
 		return path.equals("furnace") || path.equals("smoker");
+	}
+
+	private static boolean isIronFurnace(net.minecraft.client.multiplayer.ClientLevel level, BlockPos pos) {
+		return blockPath(level, pos).equals("furnace");
 	}
 
 	/** วางเตาเผาจากกระเป๋าลงบนพื้นข้างตัว */
@@ -1444,6 +1451,9 @@ public class TemplateModClient implements ClientModInitializer {
 		unreachableOres.clear();
 		resetMineState();
 		upgradeFailures = 0;
+		oreSmeltFurnace = null;
+		oreSmeltReadyTick = 0;
+		oreSmeltFailures = 0;
 		clearPath();
 		chatMessage(client, "Ore task: mine " + amount + " " + type.id()
 				+ ". I will mine visible ore first, otherwise dig down to Y=" + type.targetY() + ".");
@@ -1458,6 +1468,7 @@ public class TemplateModClient implements ClientModInitializer {
 		oreTask = null;
 		targetOre = null;
 		resetMineState();
+		oreSmeltFurnace = null;
 		clearPath();
 		if (autoMode) stopInputs(client);
 		chatMessage(client, reason);
@@ -1528,9 +1539,14 @@ public class TemplateModClient implements ClientModInitializer {
 		int level = bestPickaxeLevel(client);
 		int required = oreTask.requiredLevel();
 		if (required >= 2 && level < required) {
-			stopOreTask(client, oreTask.id() + " needs an iron pickaxe or better, and I can only craft up to stone. "
-					+ "Put an iron pickaxe in my inventory and run the command again.");
-			return false;
+			if (level < 2) {
+				if (!ensureIronPickaxe(client)) return false;
+				level = bestPickaxeLevel(client);
+			}
+			if (level < required) {
+				stopOreTask(client, oreTask.id() + " needs an iron pickaxe or better.");
+				return false;
+			}
 		}
 		int stone = BlockPlacer.count(inventory, stack -> OreCatalog.isStoneToolMaterial(BlockPlacer.pathOf(stack)));
 		if (level == 0 && stone >= 3 && upgradeFailures < 3) {
@@ -1561,6 +1577,103 @@ public class TemplateModClient implements ClientModInitializer {
 			return false;
 		}
 		return true;
+	}
+
+	/** เตรียมเหล็ก 3 ingots จาก raw iron แล้วคราฟต์ pickaxe เหล็กสำหรับแร่ระดับสูง */
+	private static boolean ensureIronPickaxe(Minecraft client) {
+		int ingots = countItemPath(client, "iron_ingot");
+		if (ingots < 3) {
+			if (oreSmeltFurnace != null) {
+				if (runTicks < oreSmeltReadyTick) return false;
+				if (useOreSmeltingFurnace(client)) return false;
+				if (oreSmeltFurnace != null) return false;
+				ingots = countItemPath(client, "iron_ingot");
+			}
+			if (ingots < 3) {
+				if (countItemPath(client, "raw_iron") == 0) {
+					stopOreTask(client, oreTask.id()
+							+ " needs an iron pickaxe. Bring an iron pickaxe or at least 3 raw iron.");
+					return false;
+				}
+				startOreSmelting(client);
+				return false;
+			}
+		}
+
+		CraftingManager.CraftingStatus status = craftTool(client, "pickaxe");
+		if (status == CraftingManager.CraftingStatus.WORKING) return false;
+		if (bestPickaxeLevel(client) >= 2) {
+			chatMessage(client, "Smelted iron and crafted an iron pickaxe.");
+			return true;
+		}
+		if (++oreSmeltFailures >= 3) {
+			stopOreTask(client, "Could not craft an iron pickaxe. Need 3 iron ingots, 2 sticks and a crafting table.");
+		}
+		return false;
+	}
+
+	private static boolean startOreSmelting(Minecraft client) {
+		if (!hasFuel(client)) {
+			if (++oreSmeltFailures >= 3) {
+				stopOreTask(client, "Cannot smelt iron: no furnace fuel.");
+			}
+			return false;
+		}
+		BlockPos furnace = findBlockNearby(client, 10, 4, pos -> isFurnace(client.level, pos));
+		if (furnace == null) {
+			if (countItemPath(client, "furnace") > 0) {
+				if (placeFurnaceNearby(client)) return false;
+			} else {
+				CraftingManager.CraftingStatus status = craftAtTable(client, "furnace", false);
+				if (status == CraftingManager.CraftingStatus.WORKING) return false;
+			}
+			if (++oreSmeltFailures >= 3) {
+				stopOreTask(client, "Cannot smelt iron: need a furnace and 3 raw iron.");
+			}
+			return false;
+		}
+		oreSmeltFurnace = furnace.immutable();
+		return useOreSmeltingFurnace(client);
+	}
+
+	private static boolean useOreSmeltingFurnace(Minecraft client) {
+		if (!isIronFurnace(client.level, oreSmeltFurnace)) {
+			oreSmeltFurnace = null;
+			return false;
+		}
+		double dx = oreSmeltFurnace.getX() + 0.5 - client.player.getX();
+		double dy = oreSmeltFurnace.getY() + 0.5 - client.player.getEyeY();
+		double dz = oreSmeltFurnace.getZ() + 0.5 - client.player.getZ();
+		double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (distance > 4.0 && !CookingManager.isBusy()) {
+			NavigationResult route = navigateToInteraction(client, oreSmeltFurnace, 3.5);
+			if (route == NavigationResult.MOVING) return true;
+			if (distance > 4.5) return false;
+		}
+		stopInputs(client);
+		facePosition(client.player, dx, dy, dz);
+		CookingManager.CookStatus status = CookingManager.tick(client, oreSmeltFurnace,
+				stack -> BlockPlacer.pathOf(stack).equals("raw_iron"));
+		switch (status) {
+			case WORKING -> {
+				return true;
+			}
+			case LOADED -> {
+				oreSmeltReadyTick = runTicks + CookingManager.cookTicksFor(CookingManager.lastLoadedCount());
+				return true;
+			}
+			case DONE -> {
+				oreSmeltFurnace = null;
+				return false;
+			}
+			default -> {
+				oreSmeltFurnace = null;
+				if (++oreSmeltFailures >= 3) {
+					stopOreTask(client, "Furnace failed while smelting raw iron.");
+				}
+				return false;
+			}
+		}
 	}
 
 	/** ไม้ที่แปลงเป็นแผ่นไม้ได้ทั้งหมด (1 ท่อน = 4 แผ่น) */
