@@ -52,8 +52,10 @@ public final class BlockPlacer {
 	 * คืนช่อง hotbar (0-8) ที่ถือไอเทมตามเงื่อนไข ถ้าของอยู่ในกระเป๋าด้านในจะสลับขึ้น hotbar ให้
 	 * คืน -1 ถ้าไม่มีของ หรือมีหน้าจออื่นเปิดอยู่
 	 */
+	@SuppressWarnings("null")
 	public static int prepareHotbar(Minecraft client, Predicate<ItemStack> wanted) {
 		if (client.player == null || client.gameMode == null) return -1;
+		@SuppressWarnings("null")
 		Inventory inventory = client.player.getInventory();
 		for (int slot = 0; slot < 9; slot++) {
 			ItemStack stack = inventory.getItem(slot);
@@ -70,6 +72,7 @@ public final class BlockPlacer {
 		if (source < 0 || client.player.containerMenu != client.player.inventoryMenu) return -1;
 
 		int target = chooseHotbarSlot(inventory);
+		@SuppressWarnings("null")
 		var menu = client.player.inventoryMenu;
 		for (Slot slot : menu.slots) {
 			if (slot.container == inventory && slot.getContainerSlot() == source) {
@@ -97,12 +100,14 @@ public final class BlockPlacer {
 	}
 
 	/** วางไอเทมในช่อง hotbar ลงบนหน้าบนของบล็อก support (เหมือนคลิกขวาที่พื้น) */
+	@SuppressWarnings("null")
 	public static boolean placeOnTop(Minecraft client, int hotbarSlot, BlockPos support) {
 		if (client.player == null || client.gameMode == null || hotbarSlot < 0 || hotbarSlot > 8) return false;
 		client.player.getInventory().setSelectedSlot(hotbarSlot);
 		BlockHitResult hit = new BlockHitResult(
 				new Vec3(support.getX() + 0.5, support.getY() + 1.0, support.getZ() + 0.5),
 				Direction.UP, support, false);
+		@SuppressWarnings("null")
 		boolean placed = client.gameMode.useItemOn(client.player, InteractionHand.MAIN_HAND, hit).consumesAction();
 		if (placed) client.player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
 		return placed;

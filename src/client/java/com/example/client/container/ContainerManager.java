@@ -25,6 +25,7 @@ public final class ContainerManager {
      * @param radius รัศมีค้นหา (บล็อก)
      * @return Optional<BlockPos> คืนค่าพิกัดกล่องที่ใกล้ที่สุด หรือ Optional.empty() หากไม่พบกล่อง
      */
+    @SuppressWarnings("null")
     public static Optional<BlockPos> findNearestContainer(ClientLevel level, BlockPos origin, int radius) {
         // [1] Guard Clause: ตรวจสอบความพร้อมของสภาวะเกม หากข้อมูลไม่ครบให้คืนค่าว่างเปล่าทันที
         if (level == null || origin == null || radius <= 0) {
