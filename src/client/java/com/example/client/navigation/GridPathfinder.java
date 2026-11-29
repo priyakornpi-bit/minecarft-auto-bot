@@ -11,6 +11,8 @@ import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
 
+import org.jspecify.annotations.NonNull;
+
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 
@@ -26,7 +28,7 @@ public final class GridPathfinder {
 	}
 
 	/** หาเส้นทางไปยังจุดยืนใดจุดหนึ่งรอบเป้าหมาย เช่น จุดที่อยู่ใกล้ต้นไม้ */
-	public List<BlockPos> findPathToAny(
+	public List<@NonNull BlockPos> findPathToAny(
 			BlockPos start, Collection<BlockPos> goals, Passability passability, int maxNodes) {
 		Set<BlockPos> goalSet = new HashSet<>();
 		for (BlockPos goal : goals) {
@@ -38,9 +40,10 @@ public final class GridPathfinder {
 		Map<BlockPos, BlockPos> cameFrom = new HashMap<>();
 		Map<BlockPos, Integer> cost = new HashMap<>();
 		Set<BlockPos> closed = new HashSet<>();
-		PriorityQueue<Node> open = new PriorityQueue<>(Comparator
-				.comparingInt(Node::estimatedTotal)
-				.thenComparingInt(Node::cost));
+		PriorityQueue<Node> open = new PriorityQueue<>(
+			Comparator.comparingInt((Node node) -> node.estimatedTotal())
+			          .thenComparingInt((Node node) -> node.cost())
+		);
 		cost.put(start, 0);
 		open.add(new Node(start.immutable(), 0, heuristic(start, goalSet)));
 
@@ -68,6 +71,7 @@ public final class GridPathfinder {
 	private static List<BlockPos> neighbours(BlockPos current, Passability passability) {
 		List<BlockPos> result = new ArrayList<>();
 		for (Direction direction : HORIZONTAL) {
+			if (direction == null) continue;
 			BlockPos sameLevel = current.relative(direction);
 			if (passability.canStandAt(sameLevel)) result.add(sameLevel);
 			BlockPos up = sameLevel.above();
