@@ -85,3 +85,13 @@ publishing {
 		// retrieving dependencies.
 	}
 }
+
+// ทดสอบในเกมจริง: ./gradlew runClientGameTest (เปิดหน้าต่างเกม ใช้โลกชั่วคราวใน build/ ไม่แตะ run/saves)
+fabricApi {
+	configureTests {
+		createSourceSet = true
+		modId = "template-mod-test"
+		enableGameTests = false
+		enableClientGameTests = true
+	}
+}

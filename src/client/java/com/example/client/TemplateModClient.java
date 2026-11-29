@@ -13,9 +13,12 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 
+import com.example.client.follow.FollowTargets;
+import com.example.client.follow.LeaderTracker;
 import com.example.client.inventory.BlockPlacer;
 import com.example.client.inventory.InventoryManager;
 import com.example.client.navigation.GridPathfinder;
+import com.example.client.navigation.TravelNavigator;
 import com.example.client.perception.PerceptionSnapshot;
 import com.example.client.planning.CookingManager;
 import com.example.client.planning.CraftingManager;
@@ -32,6 +35,13 @@ import com.example.client.rl.RlAction;
 import com.example.client.rl.RlCommand;
 import com.example.client.rl.RlEpisode;
 import com.example.client.rl.RlState;
+import com.example.client.survival.ArmorEquipper;
+import com.example.client.survival.CombatGear;
+import com.example.client.survival.EscapePlanner;
+import com.example.client.survival.Hazards;
+import com.example.client.survival.LedgeGuard;
+import com.example.client.survival.Shelter;
+import com.example.client.survival.SurvivalPolicy;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -42,8 +52,12 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -63,7 +77,8 @@ import net.minecraft.world.entity.monster.warden.Warden;   // คลังข้
 import net.minecraft.world.item.ItemStack;                     // ตำแหน่งแบบทศนิยม
 import net.minecraft.world.item.component.SwingAnimation;                     // กล่องค้นหาเอนทิตีรอบตัว
 import net.minecraft.world.level.block.state.BlockState;           // ผลการชี้เป้าบล็อก
-import net.minecraft.world.phys.BlockHitResult;                // ผลการชี้เป้าทั่วไป
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;                // ผลการชี้เป้าทั่วไป
 import net.minecraft.world.phys.HitResult;                            // คำนวณมุมหมุนหัว (yaw/pitch)
 import net.minecraft.world.phys.Vec3;              // ข้อความแจ้งสถานะบอท
 
@@ -71,6 +86,7 @@ public class TemplateModClient implements ClientModInitializer {
 	private static KeyMapping toggleKey;
 	private static KeyMapping emergencyStopKey;
 	private static boolean autoMode;
+	private static boolean screenStopRequested;
 	private static int scanCooldown;
 	private static int woodScanCooldown;
 	private static int woodSearchRadius;
@@ -197,6 +213,64 @@ public class TemplateModClient implements ClientModInitializer {
 	private static final KeyMapping.Category KEY_CATEGORY =
 			KeyMapping.Category.register(Identifier.fromNamespaceAndPath("minecraft-auto-bot", "controls"));
 
+	// ---- เอาตัวรอด ----
+	private static final SurvivalPolicy SURVIVAL = new SurvivalPolicy();
+	/** บล็อกต่อเสา/ก่อที่หลบที่ควรมีติดตัว (ที่หลบภัยใช้ 10 ก้อน) */
+	private static final int SHELTER_STOCK = 12;
+	private static BlockPos escapeTarget;
+	private static int escapeTicks;
+	private static Direction shelterExit;
+	private static boolean backingOff;
+	private static boolean shieldUp;
+	/** ศัตรูที่เจอแล้วต้องพ้นระยะเพิ่มอีกเท่านี้จึงเลิกนับ กันสลับ หนี/กลับไปทำงาน ถี่ๆ ที่ขอบระยะจนโดนตามทัน */
+	private static final double ALARM_MARGIN = 6.0;
+	private static final Set<Integer> alarmedMobs = new HashSet<>();
+	/** ไม่มีเส้นทางใดเดินเข้าใกล้ Creeper/Warden กว่าระยะนี้ */
+	private static final double LETHAL_NO_GO = 8.0;
+	/** Creeper/Warden ต้องอยู่ไกลกว่านี้จึงจะมีเวลาก่อที่หลบ หรือเปิดที่หลบออกมา */
+	private static final double LETHAL_SHELTER_CLEARANCE = 9.0;
+	/** มีศัตรูรอบที่หลบตั้งแต่เท่านี้ตัว ยังไม่ออกไป */
+	private static final int SHELTER_CROWD = 3;
+	/** ระยะเฝ้าระวังของมอนสเตอร์ยิงไกล */
+	private static final double RANGED_DISTANCE = 16.0;
+	// ---- เดินตาม (/autobot follow) ----
+	private static final double FOLLOW_DISTANCE = 3.0;
+	/** null = ไม่ได้สั่งเดินตาม, ว่าง = ตามผู้เล่นคนอื่นที่ใกล้ที่สุด */
+	private static String followQuery;
+	/** ถึงตัวเป้าหมายแล้วกำลังยืนรอ (watchdog ไม่ควรนับว่าติด) */
+	private static boolean followWaiting;
+	/** ตำแหน่งของคนที่ตามอยู่ (เห็นเอง หรือถามจากเซิร์ฟเวอร์ในเครื่องเมื่อหลุดระยะ/อยู่อีกมิติ) */
+	private static final LeaderTracker LEADER = new LeaderTracker();
+	private static final TravelNavigator TRAVEL = new TravelNavigator(TemplateModClient::selectToolForBlock);
+	/** ยอมให้ขุดและวางบล็อกระหว่างตาม (/autobot follow build on|off) */
+	private static boolean followBuild = true;
+	/** เครื่องมือเหลือใช้ไม่เกินนี้ครั้ง ให้เตรียมอันใหม่ก่อนพังกลางทาง */
+	private static final int SPARE_PICKAXE_USES = 15;
+	private static long gearCraftTick;
+	/** เครื่องมือที่กำลังคราฟต์เอง ("sword" / "pickaxe") null = ไม่ได้ทำ */
+	private static String gearCrafting;
+	/** เคยมี pickaxe ระหว่างรอบนี้: คราฟต์ pickaxe เฉพาะเพื่อทดแทน ไม่เอาไม้ที่เก็บได้ไปทำเองถ้าไม่เคยมี */
+	private static boolean hadPickaxe;
+	/** อยู่ใกล้คนที่ตามไม่เกินนี้จึงเฝ้าระวังลาวาไหล (ไกลกว่านี้ตัวนำทางเป็นคนเลี่ยง) */
+	private static final double LAVA_WATCH = 10.0;
+	/** จุดที่กำลังถอยไปหลบลาวา (null = ไม่ได้หลบ) */
+	private static BlockPos lavaRefuge;
+	/** ระยะจากคนที่ตามที่ยังแวะทำงาน (ตัดไม้ หาอาหาร ขุดแร่) ได้ */
+	private static final double WORK_LEASH = 16.0;
+	/** ตำแหน่งคนที่ตามอยู่ขณะทำงาน ใช้จำกัดรัศมีเลือกเป้าหมายงาน (null = ไม่จำกัด) */
+	private static BlockPos workAnchor;
+	/** เขาขยับเกินเท่านี้บล็อกถือว่าเดินต่อแล้ว ให้ทิ้งงานไปตาม */
+	private static final double LEADER_MOVED = 4.0;
+	/** ต้องหยุดอยู่กับที่นานเท่านี้จึงเริ่มงาน (5 วินาที) */
+	private static final int REST_BEFORE_WORK = 100;
+	private static BlockPos leaderRestSpot;
+	private static long leaderRestSince;
+	private static boolean arrivedBeside;
+	private static boolean workAvailable;
+	private static long workScanTick;
+	private static BlockPos portalTarget;
+	private static net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> currentDimension;
+
 	@Override
 	public void onInitializeClient() {
 		toggleKey = new KeyMapping(
@@ -209,6 +283,38 @@ public class TemplateModClient implements ClientModInitializer {
 				KEY_CATEGORY);
 		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> dispatcher.register(
 				LiteralArgumentBuilder.<FabricClientCommandSource>literal("autobot")
+						.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("follow")
+								.executes(context -> {
+									startFollow(Minecraft.getInstance(), "");
+									return 1;
+								})
+								.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("stop")
+										.executes(context -> {
+											stopFollow(Minecraft.getInstance());
+											return 1;
+										}))
+								.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("build")
+										.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("on")
+												.executes(context -> {
+													followBuild = true;
+													context.getSource().sendFeedback(Component.literal(
+															"[Auto Bot] While following I may dig and place blocks."));
+													return 1;
+												}))
+										.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("off")
+												.executes(context -> {
+													followBuild = false;
+													context.getSource().sendFeedback(Component.literal(
+															"[Auto Bot] While following I will not change any blocks to travel."));
+													return 1;
+												})))
+								.then(RequiredArgumentBuilder.<FabricClientCommandSource, String>argument(
+										"target", StringArgumentType.greedyString())
+										.executes(context -> {
+											startFollow(Minecraft.getInstance(),
+													StringArgumentType.getString(context, "target"));
+											return 1;
+										})))
 						.then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("wood")
 								.then(RequiredArgumentBuilder.<FabricClientCommandSource, Integer>argument(
 										"amount", IntegerArgumentType.integer(0, 2304))
@@ -291,10 +397,47 @@ public class TemplateModClient implements ClientModInitializer {
 													IntegerArgumentType.getInteger(context, "amount"));
 											return 1;
 										})))));
+		// ตอนบอทเปิดกระเป๋า/โต๊ะคราฟต์/เตา เกมไม่ส่งปุ่มลัดให้ จึงต้องดักปุ่มหยุดฉุกเฉินจากหน้าต่างเอง
+		ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
+			if (!(screen instanceof AbstractContainerScreen<?>)) return;
+			ScreenKeyboardEvents.afterKeyPress(screen).register((current, key) -> {
+				if (autoMode && emergencyStopKey.matches(key)) screenStopRequested = true;
+			});
+		});
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			onClientTick(client);
 			holdJumpInWater(client);
+			guardBystanders(client);
+			// ก้าวที่ตัวนำทางตรวจแล้วว่าปลอดภัย (ลงที่ต่ำ/ย่อตัวริมขอบ) ไม่ต้องให้ด่านกันตกหยุด
+			if (autoMode && client.player != null && client.player.isAlive() && !TRAVEL.isTrustedStep()) {
+				LedgeGuard.apply(client);
+			} else {
+				LedgeGuard.release(client);
+			}
 		});
+	}
+
+	private static boolean takeScreenStopRequest() {
+		boolean requested = screenStopRequested;
+		screenStopRequested = false;
+		return requested;
+	}
+
+	/**
+	 * การต่อสู้และล่าสัตว์โจมตีเป้าหมายโดยตรง ปุ่มซ้ายที่กดค้างจึงใช้ขุดบล็อกเท่านั้น
+	 * ถ้ามีสิ่งมีชีวิตบังอยู่ (เช่น คนที่ตาม) ต้องปล่อยปุ่ม ไม่งั้นจะตีเขา
+	 * ปุ่มขวาตอนยกโล่ก็เช่นกัน คลิกขวาใส่ชาวบ้านจะเปิดหน้าต่างแลกของ
+	 */
+	private static void guardBystanders(Minecraft client) {
+		if (!autoMode || !isAimingAtEntity(client)) return;
+		client.options.keyAttack.setDown(false);
+		if (shieldUp && !(((EntityHitResult) client.hitResult).getEntity() instanceof Enemy)) {
+			client.options.keyUse.setDown(false);
+		}
+	}
+
+	private static boolean isAimingAtEntity(Minecraft client) {
+		return client.hitResult instanceof EntityHitResult;
 	}
 
 	/**
@@ -308,13 +451,18 @@ public class TemplateModClient implements ClientModInitializer {
 	private static void holdJumpInWater(Minecraft client) {
 		var player = client.player;
 		if (!autoMode || player == null || !player.isAlive() || !player.isInWater()) return;
-		if (!client.options.keyUp.isDown()) return;
+		// ตัวนำทางกำลังดำน้ำตามคน (มันคุมอากาศและพาขึ้นเอง)
+		if (TRAVEL.isDiving()) return;
+		// ตอนเดินตามให้ลอยตัวไว้เสมอแม้ยืนรอ และใกล้หมดอากาศต้องว่ายขึ้นทุกกรณี
+		if (!client.options.keyUp.isDown() && followQuery == null && player.getAirSupply() > 120) return;
 		client.options.keyJump.setDown(true);
 		// sprint ตอนหัวจมน้ำ = ท่าว่ายดำน้ำตามมุมกล้อง จะพาจมลง ไม่ใช่ขึ้นฝั่ง
 		if (player.isUnderWater()) client.options.keySprint.setDown(false);
 	}
 
 	private static void onClientTick(Minecraft client) {
+		releaseBackOff(client);
+		TRAVEL.releaseKeys(client);
 		while (toggleKey.consumeClick()) {
 			if (client.getSingleplayerServer() == null || client.player == null) {
 				message(client, "Automatic mode is available in Singleplayer only.");
@@ -372,6 +520,16 @@ public class TemplateModClient implements ClientModInitializer {
 				criticalJumpTicks = 0;
 				rlActionTicks = 0;
 				activeRlAction = null;
+				TRAVEL.reset();
+				portalTarget = null;
+				currentDimension = null;
+				gearCraftTick = 0;
+				gearCrafting = null;
+				hadPickaxe = false;
+				workScanTick = 0;
+				leaderRestSpot = null;
+				arrivedBeside = false;
+				resetSurvival();
 				clearPath();
 				RL_EPISODE.reset();
 				try {
@@ -387,7 +545,7 @@ public class TemplateModClient implements ClientModInitializer {
 				message(client, "Automatic mode disabled.");
 			}
 		}
-		while (emergencyStopKey.consumeClick()) {
+		while (emergencyStopKey.consumeClick() || takeScreenStopRequest()) {
 			autoMode = false;
 			targetOre = null;
 			targetWood = null;
@@ -402,6 +560,9 @@ public class TemplateModClient implements ClientModInitializer {
 			unstuckTicks = 0;
 			pillarFailures = 0;
 			stopEating(client, false);
+			resetSurvival();
+			TRAVEL.reset();
+			CookingManager.reset();
 			clearPath();
 			stopInputs(client);
 			finishRun(client, "Emergency stop.");
@@ -422,6 +583,7 @@ public class TemplateModClient implements ClientModInitializer {
 			return;
 		}
 		deathRecoveryPending = false;
+		handleDimensionChange(client);
 		latestPerception = PerceptionSnapshot.capture(client);
 		runTicks++;
 		checkToolDurability(client);
@@ -429,21 +591,22 @@ public class TemplateModClient implements ClientModInitializer {
 		if (runTicks % 1200 == 0) {
 			chatMessage(client, "The system is running: " + elapsedSeconds() + " seconds.");
 		}
-		// ตรวจอาการติดจากผลของ tick ที่แล้ว (ปุ่มที่กดไว้ + ตำแหน่งตอนนี้) ถ้ากำลังแก้อาการติดอยู่ให้ทำต่อ
-		if (updateStuckWatchdog(client)) return;
 		if (autoEating && client.player.getFoodData().getFoodLevel() >= 20) stopEating(client, true);
 		if (targetMob != null && !targetMob.isAlive()) {
 			defeatedMobs++;
 			targetMob = null;
 			criticalJumpTicks = 0;
 		}
-		LivingEntity nearbyHostile = findNearbyHostile(client);
+		List<LivingEntity> hostiles = findHostiles(client);
+		LivingEntity nearbyHostile = hostiles.isEmpty() ? null : hostiles.get(0);
 		if (nearbyHostile != null && nearbyHostile != targetMob) {
 			engagedMobs++;
 		}
 		targetMob = nearbyHostile;
-		// อยู่ในน้ำลึก: A* หาทางไม่ได้เพราะไม่มีพื้นให้ยืน จึงต้องว่ายเข้าฝั่งก่อนทำอย่างอื่น
-		if (needsToSwim(client)) {
+		// อยู่ในน้ำลึกหรือลาวา: A* หาทางไม่ได้เพราะไม่มีพื้นให้ยืน จึงต้องว่ายเข้าฝั่งก่อนทำอย่างอื่น
+		// ตอนเดินตาม ตัวนำทางว่ายน้ำไปหาเป้าหมายเอง (ลาวายังต้องรีบขึ้นฝั่ง)
+		if (needsToSwim(client) && (followQuery == null || client.player.isInLava())) {
+			Shelter.reset();
 			handleSwimming(client);
 			return;
 		}
@@ -452,26 +615,28 @@ public class TemplateModClient implements ClientModInitializer {
 			swimTarget = null;
 			badShores.clear();
 		}
-		// Creeper และ Warden อันตรายแม้ยังไม่ถึงระยะโจมตี จึงไม่ปล่อยให้ RL เลือกเข้าไปสู้
-		if (mustKeepDistanceFrom(targetMob, client.player)) {
-			handleFlee(client);
+		if (!isCrafting() && !CookingManager.isBusy()) {
+			if (runTicks % 20 == 0) ArmorEquipper.equipOne(client);
+			if (runTicks % 10 == 5) CombatGear.equipOffhand(client);
+		}
+		// เอาตัวรอดมาก่อนทุกอย่าง รวมถึง watchdog (ท่าแก้อาการติดไม่สนใจมอนสเตอร์)
+		if (runSurvivalStep(client, hostiles)) {
+			unstuckTicks = 0;
+			unstuckDigTarget = null;
+			stuckAnchor = null;
+			idleTicks = 0;
+			followWaiting = false;
 			return;
 		}
+		// ตรวจอาการติดจากผลของ tick ที่แล้ว (ปุ่มที่กดไว้ + ตำแหน่งตอนนี้) ถ้ากำลังแก้อาการติดอยู่ให้ทำต่อ
+		if (craftMissingGear(client)) return;
+		// ตอนเดินตาม ตัวนำทางแก้อาการติดเอง watchdog ใช้เฉพาะตอนแวะทำงาน
+		if (followQuery != null) {
+			runFollowStep(client);
+			return;
+		}
+		if (updateStuckWatchdog(client)) return;
 		RlAction action = chooseRlAction(client);
-		if (action == RlAction.EAT && handleAutoEating(client)) return;
-		if (action == RlAction.FLEE && targetMob != null) {
-			handleFlee(client);
-			return;
-		}
-		if (action == RlAction.DEFEND && targetMob != null) {
-			handleMob(client);
-			return;
-		}
-		if (targetMob != null) {
-			// ถ้า policy ไม่ส่งคำสั่งต่อสู้ ให้เลือกหนีเป็น fallback เพื่อไม่เดินเข้าหาศัตรู
-			handleFlee(client);
-			return;
-		}
 		// เก็บท่อนไม้/แร่ที่หล่นก่อนตีต้นถัดไป ไม่งั้นของที่ตัดได้จะตกค้างอยู่บนพื้น
 		// ห้ามวิ่งไปเก็บของตอนยืนบนเสา ไม่งั้นจะเดินตกเสา
 		boolean onPillar = pillarBase != null || isOnOwnScaffold(client);
@@ -499,6 +664,8 @@ public class TemplateModClient implements ClientModInitializer {
 				return;
 			}
 		}
+		// เตรียมบล็อกไว้ก่อที่หลบภัยก่อนเริ่มงาน (ตอนโดนล้อมแล้วหาไม่ทัน)
+		if (!onPillar && !isCrafting() && !CookingManager.isBusy() && stockShelterBlocks(client)) return;
 		// อาหารมาก่อนงานอื่น (หิวตายก่อนขุดแร่เสร็จไม่ได้)
 		if ((action == RlAction.FOLLOW_COMMAND || action == RlAction.GATHER || action == RlAction.MINE)
 				&& runFoodTask(client)) return;
@@ -535,7 +702,7 @@ public class TemplateModClient implements ClientModInitializer {
 		}
 		// อยู่บนเสา/กำลังต่อเสา/กำลังคราฟต์ เป็นการยืนนิ่งที่ตั้งใจ ไม่นับว่าติด
 		boolean intentionalStill = pillarBase != null || isOnOwnScaffold(client) || isCrafting() || CookingManager.isBusy()
-				|| autoEating || player.containerMenu != player.inventoryMenu;
+				|| autoEating || followWaiting || player.containerMenu != player.inventoryMenu;
 		var o = client.options;
 		boolean anyInput = o.keyUp.isDown() || o.keyAttack.isDown() || o.keyUse.isDown() || o.keyJump.isDown();
 		if (!anyInput && !intentionalStill && player.onGround()) {
@@ -682,6 +849,7 @@ public class TemplateModClient implements ClientModInitializer {
 			targetOre = null;
 			return "ore unreachable";
 		}
+		if (followQuery != null) return "cannot reach the one I am following";
 		if (oreTask != null && mineDirection != null) {
 			mineDirection = mineDirection.getClockWise();
 			mineLegSteps = 0;
@@ -713,20 +881,10 @@ public class TemplateModClient implements ClientModInitializer {
 		boolean needsWood = oreTask == null && !foodTaskActive() && ResourcePlanner.needsMoreWood(countLogs(client));
 		List<RlAction> legal = new ArrayList<>();
 		int food = player.getFoodData().getFoodLevel();
-		int foodSlot = findBestFoodSlot(player);
-		if (food <= 6 && foodSlot >= 0) {
-			legal.add(RlAction.EAT);
-		} else {
-			legal.add(RlAction.FOLLOW_COMMAND);
-			if (needsWood) legal.add(RlAction.GATHER);
-			else legal.add(RlAction.MINE);
-			if (food <= 14 && foodSlot >= 0) legal.add(RlAction.EAT);
-			if (targetMob != null) {
-				legal.clear();
-				legal.add(RlAction.DEFEND);
-				if (player.getHealth() <= 12.0F) legal.add(RlAction.FLEE);
-			}
-		}
+		// การกิน/สู้/หนีตัดสินใน runSurvivalStep แล้ว RL เลือกเฉพาะงานที่ทำตอนปลอดภัย
+		legal.add(RlAction.FOLLOW_COMMAND);
+		if (needsWood) legal.add(RlAction.GATHER);
+		else legal.add(RlAction.MINE);
 
 		boolean mustChoose = activeRlAction == null || rlActionTicks <= 0 || !legal.contains(activeRlAction);
 		if (mustChoose) {
@@ -1001,7 +1159,8 @@ public class TemplateModClient implements ClientModInitializer {
 		LivingEntity best = null;
 		double bestDistance = Double.MAX_VALUE;
 		for (LivingEntity animal : animals) {
-			if (animal.isBaby() || animal.hasCustomName() || ignoredAnimals.contains(animal.getId())) continue;
+			if (animal.isBaby() || animal.hasCustomName() || ignoredAnimals.contains(animal.getId())
+					|| !withinLeash(animal.blockPosition())) continue;
 			if (animal instanceof net.minecraft.world.entity.Leashable leashable && leashable.isLeashed()) continue;
 			long adults = animals.stream().filter(other -> other.getType() == animal.getType() && !other.isBaby()).count();
 			if (adults <= 2) continue;
@@ -1022,6 +1181,10 @@ public class TemplateModClient implements ClientModInitializer {
 	private static void selectWeapon(Minecraft client) {
 		var player = client.player;
 		for (String tool : new String[]{"sword", "axe"}) {
+			if (InventoryManager.findBestToolSlot(player, tool) < 0) {
+				// อาวุธอยู่ในกระเป๋าด้านใน: ย้ายขึ้น hotbar ก่อน
+				BlockPlacer.prepareHotbar(client, stack -> BlockPlacer.pathOf(stack).endsWith("_" + tool));
+			}
 			int slot = InventoryManager.findBestToolSlot(player, tool);
 			if (slot >= 0 && !InventoryManager.isAlmostBroken(player.getInventory().getItem(slot))) {
 				player.getInventory().setSelectedSlot(slot);
@@ -1336,7 +1499,7 @@ public class TemplateModClient implements ClientModInitializer {
 		for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-radius, -vertical, -radius),
 				origin.offset(radius, vertical, radius))) {
 			double distance = pos.distSqr(origin);
-			if (distance >= bestDistance || !wanted.test(pos)) continue;
+			if (distance >= bestDistance || !wanted.test(pos) || !withinLeash(pos)) continue;
 			best = pos.immutable();
 			bestDistance = distance;
 		}
@@ -1752,7 +1915,7 @@ public class TemplateModClient implements ClientModInitializer {
 		BlockPos best = null;
 		double bestDistance = Double.MAX_VALUE;
 		for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-12, -8, -12), origin.offset(12, 8, 12))) {
-			if (!isWantedOre(client, pos, pickaxeLevel)) continue;
+			if (!isWantedOre(client, pos, pickaxeLevel) || !withinLeash(pos)) continue;
 			double distance = pos.distToCenterSqr(eye);
 			if (distance >= bestDistance) continue;
 			if (distance > 4.5 * 4.5 && !isExposed(client.level, pos)) continue;
@@ -1961,24 +2124,812 @@ public class TemplateModClient implements ClientModInitializer {
 			return;
 		}
 		var player = client.player;
-		double dx = player.getX() - targetMob.getX();
-		double dz = player.getZ() - targetMob.getZ();
-		double length = Math.max(0.001, Math.sqrt(dx * dx + dz * dz));
-		double escapeDistance = safeDistance(targetMob) + 4.0;
-		BlockPos escapeTarget = BlockPos.containing(
-				player.getX() + dx / length * escapeDistance,
-				player.getY(),
-				player.getZ() + dz / length * escapeDistance);
-		NavigationResult result = navigateToInteraction(client, escapeTarget, 0.6);
-		if (result == NavigationResult.NO_PATH) {
-			Direction left = player.getDirection().getCounterClockWise();
-			BlockPos detour = player.blockPosition().relative(left);
-			if (!canStandAt(client.level, detour)) detour = player.blockPosition().relative(left.getOpposite());
-			if (canStandAt(client.level, detour)) {
-				player.setYRot(left.toYRot());
-				startSprintForward(client, player.onGround());
-			} else stopInputs(client);
+		client.options.keyUse.setDown(false);
+		client.options.keyAttack.setDown(false);
+		if (escapeTarget == null || escapeTicks-- <= 0 || escapeTarget.distToCenterSqr(player.position()) < 4.0) {
+			escapeTarget = chooseEscapeTarget(client);
+			escapeTicks = 15;
 		}
+		if (escapeTarget != null) {
+			if (navigateToInteraction(client, escapeTarget, 0.8) == NavigationResult.MOVING) return;
+			escapeTarget = null;
+		}
+		List<LivingEntity> lethal = findLethal(client);
+		LivingEntity runFrom = lethal.isEmpty() ? targetMob : lethal.get(0);
+		moveToward(client, player.getX() - runFrom.getX(), player.getZ() - runFrom.getZ());
+	}
+
+	/** Creeper/Warden ในรัศมีมองกว้าง เรียงจากใกล้ไปไกล */
+	private static List<LivingEntity> findLethal(Minecraft client) {
+		var player = client.player;
+		return client.level.getEntitiesOfClass(LivingEntity.class, player.getBoundingBox().inflate(24.0),
+				mob -> mob.isAlive() && mustKeepDistanceFrom(mob)
+						&& Math.abs(mob.getY() - player.getY()) <= 6.0).stream()
+				.sorted((first, second) -> Double.compare(
+						first.distanceToSqr(player), second.distanceToSqr(player)))
+				.toList();
+	}
+
+	/** จุดหนีที่เดินไปถึงได้จริงและห่างศัตรูทุกตัวที่สุด */
+	private static BlockPos chooseEscapeTarget(Minecraft client) {
+		var player = client.player;
+		// มองกว้างกว่าระยะอันตราย ไม่งั้นอาจหนีเข้าหาตัวที่รออยู่ถัดไป
+		List<EscapePlanner.Point> threats = client.level.getEntitiesOfClass(LivingEntity.class,
+				player.getBoundingBox().inflate(24.0),
+				mob -> mob instanceof Enemy && mob.isAlive() && isProvoked(mob)
+						&& Math.abs(mob.getY() - player.getY()) <= 6.0).stream()
+				.map(mob -> new EscapePlanner.Point(mob.getX(), mob.getZ())).toList();
+		List<EscapePlanner.Point> lethal = findLethal(client).stream()
+				.map(mob -> new EscapePlanner.Point(mob.getX(), mob.getZ())).toList();
+		BlockPos here = standingCell(client);
+		// วนอยู่ใกล้คนที่ตามเฉพาะตอนมีศัตรูตัวเดียวและเลือดยังดี
+		// โดนหลายตัวหรือเลือดน้อยต้องวิ่งตรงออกไป (เราเร็วกว่า การวนกลับคือเดินเข้าฝูง) แล้วค่อยเดินกลับทีหลัง
+		BlockPos seen = LEADER.lastSeen(client.level.dimension());
+		boolean mayCircle = followQuery != null && seen != null && threats.size() <= 1 && !SURVIVAL.isRecovering();
+		EscapePlanner.Point anchor = mayCircle
+				? new EscapePlanner.Point(seen.getX() + 0.5, seen.getZ() + 0.5) : null;
+		int tried = 0;
+		for (EscapePlanner.Point point : EscapePlanner.rankEscapePoints(
+				new EscapePlanner.Point(player.getX(), player.getZ()), threats, lethal, 12.0, anchor)) {
+			for (int dy : new int[]{0, 1, -1, 2, -2, 3, -3}) {
+				BlockPos candidate = BlockPos.containing(point.x(), here.getY() + dy, point.z());
+				if (!canStandAt(client.level, candidate) || Hazards.isDangerousStand(client.level, candidate)) continue;
+				if (!PATHFINDER.findPathToAny(here, List.of(candidate), safePassability(client, here), 600).isEmpty()) {
+					return candidate;
+				}
+				if (++tried >= 6) return null; // จำกัดจำนวน A* ต่อ tick
+				break;
+			}
+		}
+		return null;
+	}
+
+	/** ช่องที่ A* เดินผ่านได้: ยืนได้และไม่เจ็บ (ยกเว้นช่องที่ยืนอยู่ ไม่งั้นจะเดินออกจากที่อันตรายไม่ได้) */
+	private static GridPathfinder.Passability safePassability(Minecraft client, BlockPos here) {
+		List<LivingEntity> lethal = findLethal(client);
+		return new GridPathfinder.Passability() {
+			@Override
+			public boolean canStandAt(BlockPos feet) {
+				return TemplateModClient.canStandAt(client.level, feet)
+						&& (feet.equals(here)
+								|| (!Hazards.isDangerousStand(client.level, feet) && !approachesLethal(feet)));
+			}
+
+			/** อยู่ในเขตอันตรายและใกล้ตัวมันกว่าจุดที่ยืน (ถ้าอยู่ในเขตแล้วยังเดินถอยออกได้) */
+			private boolean approachesLethal(BlockPos feet) {
+				for (LivingEntity mob : lethal) {
+					double there = mob.distanceToSqr(feet.getX() + 0.5, feet.getY(), feet.getZ() + 0.5);
+					if (there < LETHAL_NO_GO * LETHAL_NO_GO
+							&& there < mob.distanceToSqr(here.getX() + 0.5, here.getY(), here.getZ() + 0.5)) {
+						return true;
+					}
+				}
+				return false;
+			}
+
+			@Override
+			public boolean hasFloorAt(BlockPos floor) {
+				return !isLava(client.level, floor) && !isEmptyCollision(client.level, floor)
+						&& !isTallCollision(client.level, floor);
+			}
+
+			@Override
+			public boolean isClear(BlockPos position) {
+				return isEmptyCollision(client.level, position);
+			}
+		};
+	}
+
+	// ===================== เอาตัวรอด =====================
+
+	/** @return true ถ้า tick นี้ใช้ไปกับการเอาตัวรอด (ห้ามทำงานอื่น) */
+	private static boolean runSurvivalStep(Minecraft client, List<LivingEntity> hostiles) {
+		var player = client.player;
+		int close = (int) hostiles.stream().filter(mob -> mob.distanceToSqr(player) <= 36.0).count();
+		boolean mustAvoid = hostiles.stream().anyMatch(TemplateModClient::mustKeepDistanceFrom);
+		double nearest = targetMob == null ? Double.MAX_VALUE : player.distanceTo(targetMob);
+		boolean hasFood = findBestFoodSlot(player) >= 0;
+		SurvivalPolicy.Response response = SURVIVAL.decide(new SurvivalPolicy.Situation(player.getHealth(),
+				player.getFoodData().getFoodLevel(), hasFood, hostiles.size(), close, nearest, mustAvoid, hasWeapon(client)));
+		if (Shelter.isActive()) {
+			runShelterStep(client, hostiles, hasFood);
+			return true;
+		}
+		if (autoEating && response != SurvivalPolicy.Response.EAT) stopEating(client, true);
+		if (response == SurvivalPolicy.Response.WORK) return false;
+		// หน้าจอคราฟต์/เตาที่เปิดค้างทำให้ขยับไม่ได้ ต้องปิดก่อน
+		if (isCrafting() || player.containerMenu != player.inventoryMenu) {
+			CraftingManager.cancel(client);
+			CookingManager.reset();
+			if (player.containerMenu != player.inventoryMenu) player.closeContainer();
+		}
+		LivingEntity creeper = huntableCreeper(client, hostiles);
+		if (creeper != null && response == SurvivalPolicy.Response.RETREAT) {
+			targetMob = creeper;
+			handleCreeper(client, creeper);
+			return true;
+		}
+		// มีลูกธนูจะมาหรือ Creeper กำลังระเบิดใกล้ตัว: ยกโล่หันเข้าหา
+		LivingEntity shot = blockWorthy(client, hostiles);
+		// ตอนต้องถอยหรือกิน ไม่ยืนยกโล่ค้าง (จะไม่ได้หนีไปก่อที่หลบ) ยกเว้น Creeper กำลังระเบิด
+		if (shot instanceof Creeper && response != SurvivalPolicy.Response.EAT) {
+			raiseShield(client, shot);
+			return true;
+		}
+		if (shot != null && response == SurvivalPolicy.Response.FIGHT && player.distanceTo(shot) > 3.0) {
+			raiseShield(client, shot);
+			// เดินเข้าหาคนยิงทั้งที่ยกโล่อยู่ ไม่ยืนรับธนูอยู่กับที่
+			client.options.keyUp.setDown(true);
+			client.options.keyJump.setDown(player.horizontalCollision && player.onGround());
+			return true;
+		}
+		switch (response) {
+			case EAT -> {
+				return handleAutoEating(client);
+			}
+			case FIGHT -> handleMob(client);
+			case RETREAT -> {
+				if (SURVIVAL.isRecovering() && !lethalWithin(client, LETHAL_SHELTER_CLEARANCE) && Shelter.canStart(client)) {
+					Shelter.start(client);
+					shelterExit = null;
+					chatMessage(client, "Health is low (" + (int) player.getHealth() + "). Building a shelter.");
+					runShelterStep(client, hostiles, hasFood);
+				} else if (targetMob != null) {
+					handleFlee(client);
+				} else {
+					stopInputs(client);
+				}
+			}
+			default -> stopInputs(client);
+		}
+		return true;
+	}
+
+	/** เลือดต้องเหลืออย่างน้อยเท่านี้จึงเข้าไปตี Creeper */
+	private static final float CREEPER_HUNT_HEALTH = 16.0F;
+	/** ศัตรูอื่นต้องอยู่ไกลกว่านี้ จึงมีสมาธิจัดการ Creeper */
+	private static final double CREEPER_SOLO_RANGE = 14.0;
+
+	/** Creeper ที่ตีแล้วถอยได้อย่างปลอดภัย: มีอาวุธ เลือดดี และมีมันตัวเดียวอยู่ใกล้ (null = ให้หนี) */
+	private static LivingEntity huntableCreeper(Minecraft client, List<LivingEntity> hostiles) {
+		var player = client.player;
+		if (SURVIVAL.isRecovering() || player.getHealth() < CREEPER_HUNT_HEALTH || !hasWeapon(client)
+				|| player.isInWater() || isOnOwnScaffold(client)) {
+			return null;
+		}
+		LivingEntity creeper = null;
+		for (LivingEntity mob : hostiles) { // เรียงจากใกล้ไปไกล
+			if (creeper == null && mob instanceof Creeper) creeper = mob;
+			else if (mob.distanceToSqr(player) <= CREEPER_SOLO_RANGE * CREEPER_SOLO_RANGE) return null;
+		}
+		if (creeper == null || Math.abs(creeper.getY() - player.getY()) > 1.5 || !player.hasLineOfSight(creeper)) return null;
+		return creeper;
+	}
+
+	/**
+	 * วิ่งเข้าตีหนึ่งครั้ง (วิ่งตีทำให้มันกระเด็น) แล้วถอยออกจนอาวุธฟื้นแรง
+	 * ถ้ามันเริ่มพองตัวให้ถอยให้พ้น 7 บล็อกซึ่งชนวนจะดับ หรือยกโล่ถ้าถอยไม่ทัน
+	 */
+	private static void handleCreeper(Minecraft client, LivingEntity target) {
+		var player = client.player;
+		Creeper creeper = (Creeper) target;
+		double distance = player.distanceTo(creeper);
+		boolean swelling = creeper.getSwellDir() > 0;
+		selectWeapon(client);
+		client.options.keyAttack.setDown(false);
+		client.options.keyUse.setDown(false);
+		client.options.keyJump.setDown(false);
+		if (swelling && distance < 7.5) {
+			if (CombatGear.holdsShield(client) && creeper.getSwelling(1.0F) > 0.5F && distance < 5.0) {
+				raiseShield(client, creeper);
+			} else {
+				moveToward(client, player.getX() - creeper.getX(), player.getZ() - creeper.getZ());
+			}
+			return;
+		}
+		faceEntity(player, creeper);
+		if (player.getAttackStrengthScale(0.5F) < 0.9F) {
+			client.options.keyUp.setDown(false);
+			client.options.keySprint.setDown(false);
+			if (distance < 6.0) {
+				client.options.keyDown.setDown(true);
+				backingOff = true;
+			}
+			return;
+		}
+		client.options.keyUp.setDown(true);
+		client.options.keySprint.setDown(true);
+		if (player.isWithinEntityInteractionRange(creeper, 0.0)) {
+			client.gameMode.attack(player, creeper);
+			player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
+		}
+	}
+
+	/** เวลาที่ค้างโล่ต่อหลังเห็นการง้าง ครอบคลุมจังหวะปล่อยและเวลาบินของลูกธนู */
+	private static final int ARROW_FLIGHT_TICKS = 24;
+	private static LivingEntity shieldThreat;
+	private static long shieldHoldUntil;
+
+	/** ตัวที่ควรยกโล่รับ: คนยิงธนูที่กำลังง้างอยู่ หรือ Creeper ที่ใกล้ระเบิดในระยะประชิด */
+	private static LivingEntity blockWorthy(Minecraft client, List<LivingEntity> hostiles) {
+		if (!CombatGear.holdsShield(client)) return null;
+		var player = client.player;
+		// ลูกธนูยังบินอยู่หลังมันปล่อยสาย จึงต้องค้างโล่ไว้ต่ออีกช่วงหนึ่ง
+		if (runTicks < shieldHoldUntil && shieldThreat != null && shieldThreat.isAlive()) return shieldThreat;
+		for (LivingEntity mob : hostiles) {
+			if (!player.hasLineOfSight(mob)) continue;
+			if (mob instanceof Creeper creeper && creeper.getSwelling(1.0F) > 0.5F && mob.distanceToSqr(player) < 25.0) {
+				return mob;
+			}
+			if (safeDistance(mob) == RANGED_DISTANCE && mob.isUsingItem() && mob.getTicksUsingItem() >= 8) {
+				shieldThreat = mob;
+				shieldHoldUntil = runTicks + ARROW_FLIGHT_TICKS;
+				return mob;
+			}
+		}
+		return null;
+	}
+
+	private static void raiseShield(Minecraft client, LivingEntity threat) {
+		var player = client.player;
+		// ของในมือหลักต้องไม่ใช่ของที่คลิกขวาได้ ไม่งั้นจะกินหรือวางบล็อกแทนการยกโล่
+		if (hasWeapon(client)) selectWeapon(client);
+		else selectHandSlot(client);
+		stopEating(client, false);
+		client.options.keyUp.setDown(false);
+		client.options.keySprint.setDown(false);
+		client.options.keyJump.setDown(false);
+		client.options.keyAttack.setDown(false);
+		faceEntity(player, threat);
+		// กำลังกินอยู่ ต้องปล่อยปุ่มก่อนหนึ่ง tick จึงจะเปลี่ยนไปยกโล่ได้
+		client.options.keyUse.setDown(!isUsing(client, InteractionHand.MAIN_HAND));
+		shieldUp = true;
+	}
+
+	private static boolean isUsing(Minecraft client, InteractionHand hand) {
+		return client.player.isUsingItem() && client.player.getUsedItemHand() == hand;
+	}
+
+	/** สร้างที่หลบ → พักฟื้น (กินไปด้วย) → ทุบกำแพงออกเมื่อเลือดกลับมาพอ */
+	private static void runShelterStep(Minecraft client, List<LivingEntity> hostiles, boolean hasFood) {
+		var player = client.player;
+		int food = player.getFoodData().getFoodLevel();
+		boolean cannotHeal = food < 18 && !hasFood;
+		boolean healed = !SURVIVAL.isRecovering() || (cannotHeal && hostiles.isEmpty());
+		// มี Creeper หรือฝูงมอนสเตอร์รออยู่ข้างนอก: ยังไม่เปิด (มองไม่เห็นเรานานๆ มันจะเดินจากไปเอง)
+		if (healed && !lethalWithin(client, LETHAL_SHELTER_CLEARANCE) && enemiesWithin(client, 6.0) < SHELTER_CROWD) {
+			stopEating(client, true);
+			if (shelterExit == null) shelterExit = safestSide(client, hostiles);
+			selectToolForBlock(client, client.level.getBlockState(player.blockPosition().relative(shelterExit)));
+			if (Shelter.open(client, shelterExit)) shelterExit = null;
+			return;
+		}
+		if (!Shelter.isComplete(client)) {
+			stopEating(client, true);
+			// มอนสเตอร์ที่ยืนขวางช่องกำแพง: ตีให้กระเด็นออกไปก่อน
+			if (targetMob != null && player.distanceTo(targetMob) <= 3.0 && player.getAttackStrengthScale(0.5F) >= 0.9F) {
+				selectWeapon(client);
+				faceEntity(player, targetMob);
+				client.gameMode.attack(player, targetMob);
+				player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
+				return;
+			}
+			if (!Shelter.tick(client)) {
+				stopInputs(client);
+				chatMessage(client, "Could not finish the shelter here. Running instead.");
+			}
+			return;
+		}
+		boolean wantsFood = hasFood && (food <= 14 || (player.getHealth() < 20.0F && food < 18)
+				|| (autoEating && food < 20));
+		if (!wantsFood || !handleAutoEating(client)) {
+			stopEating(client, true);
+			stopInputs(client);
+		}
+	}
+
+	private static boolean lethalWithin(Minecraft client, double distance) {
+		return findLethal(client).stream().anyMatch(mob -> mob.distanceToSqr(client.player) <= distance * distance);
+	}
+
+	/** จำนวนศัตรูรอบตัว นับรวมตัวที่มีกำแพงบัง */
+	private static long enemiesWithin(Minecraft client, double distance) {
+		return client.level.getEntitiesOfClass(LivingEntity.class, client.player.getBoundingBox().inflate(distance),
+				mob -> mob instanceof Enemy && mob.isAlive() && isProvoked(mob)
+						&& mob.distanceToSqr(client.player) <= distance * distance).size();
+	}
+
+	private static Direction safestSide(Minecraft client, List<LivingEntity> hostiles) {
+		Direction best = Direction.NORTH;
+		double bestDistance = -1.0;
+		for (Direction side : Direction.Plane.HORIZONTAL) {
+			BlockPos outside = client.player.blockPosition().relative(side, 2);
+			double nearest = hostiles.stream().mapToDouble(mob -> mob.distanceToSqr(outside.getX() + 0.5,
+					outside.getY(), outside.getZ() + 0.5)).min().orElse(Double.MAX_VALUE);
+			// ฝั่งที่ออกไปแล้วยืนได้มาก่อน ไม่ทุบออกไปเจอหน้าผาหรือลาวา
+			if (!canStandAt(client.level, client.player.blockPosition().relative(side, 2))) nearest *= 0.1;
+			if (nearest > bestDistance) {
+				best = side;
+				bestDistance = nearest;
+			}
+		}
+		return best;
+	}
+
+	private static boolean hasWeapon(Minecraft client) {
+		return BlockPlacer.count(client.player.getInventory(), stack -> {
+			String path = BlockPlacer.pathOf(stack);
+			return (path.endsWith("_sword") || path.endsWith("_axe")) && !InventoryManager.isAlmostBroken(stack);
+		}) > 0;
+	}
+
+	private static boolean hasSparePickaxe(Minecraft client) {
+		return BlockPlacer.count(client.player.getInventory(), stack -> BlockPlacer.pathOf(stack).endsWith("_pickaxe")
+				&& stack.getMaxDamage() - stack.getDamageValue() > SPARE_PICKAXE_USES) > 0;
+	}
+
+	/**
+	 * ยังปลอดภัยแต่ไม่มีอาวุธ หรือตอนเดินตามแล้ว pickaxe ใกล้พัง: คราฟต์จากวัสดุในกระเป๋า
+	 * @return true ถ้ากำลังคราฟต์
+	 */
+	private static boolean craftMissingGear(Minecraft client) {
+		hadPickaxe |= BlockPlacer.count(client.player.getInventory(),
+				stack -> BlockPlacer.pathOf(stack).endsWith("_pickaxe")) > 0;
+		if (gearCrafting == null) {
+			if (isCrafting() || CookingManager.isBusy() || runTicks < gearCraftTick || !client.player.onGround()) {
+				return false;
+			}
+			if (!hasWeapon(client) && hasToolMaterials(client, 2)) {
+				gearCrafting = "sword";
+			} else if (followQuery != null && followBuild && hadPickaxe && !hasSparePickaxe(client)
+					&& hasToolMaterials(client, 3)) {
+				gearCrafting = "pickaxe";
+			} else {
+				return false;
+			}
+		}
+		// การคราฟต์มีหลายขั้น (ไม้ → โต๊ะ → ด้าม → เครื่องมือ) และว่างชั่วครู่ระหว่างขั้น จึงจำเองว่ายังทำอยู่
+		boolean done = gearCrafting.equals("sword") ? hasWeapon(client) : hasSparePickaxe(client);
+		if ((!done || isCrafting()) && craftTool(client, gearCrafting) == CraftingManager.CraftingStatus.WORKING) {
+			return true;
+		}
+		gearCrafting = null;
+		if (!done) gearCraftTick = runTicks + 1200; // พลาดแล้วค่อยลองใหม่ใน 1 นาที
+		return false;
+	}
+
+	/** มีวัสดุหัวเครื่องมือตามจำนวน + ของทำด้าม + โต๊ะคราฟต์ (มีอยู่ ใกล้ๆ หรือทำใหม่ได้) */
+	private static boolean hasToolMaterials(Minecraft client, int units) {
+		var inventory = client.player.getInventory();
+		int planks = planksAvailable(inventory);
+		boolean table = countItemPath(client, "crafting_table") > 0
+				|| CraftingManager.findNearbyCraftingTable(client.level, client.player.blockPosition(), 16) != null;
+		boolean sticks = countItemPath(client, "stick") >= 2;
+		boolean stone = BlockPlacer.count(inventory,
+				stack -> OreCatalog.isStoneToolMaterial(BlockPlacer.pathOf(stack))) >= units
+				|| countItemPath(client, "iron_ingot") >= units || countItemPath(client, "diamond") >= units;
+		int needed = (table ? 0 : 4) + (sticks ? 0 : 2) + (stone ? 0 : units);
+		return planks >= needed;
+	}
+
+	/** ขุดดินใกล้มือเก็บไว้ก่อที่หลบภัย คืน true ถ้ากำลังขุด */
+	private static boolean stockShelterBlocks(Minecraft client) {
+		var player = client.player;
+		if (BlockPlacer.count(player.getInventory(), BlockPlacer::isScaffold) >= SHELTER_STOCK || !player.onGround()) {
+			return false;
+		}
+		if (scaffoldDigTarget == null || client.level.getBlockState(scaffoldDigTarget).isAir()
+				|| scaffoldDigTarget.distToCenterSqr(player.getEyePosition()) > 16.0) {
+			scaffoldDigTarget = findDiggableDirt(client);
+			scaffoldDigTicks = 0;
+			if (scaffoldDigTarget == null) return false;
+		}
+		if (++scaffoldDigTicks > 100) return false; // ขุดไม่ออก: ไม่ให้ขวางงานหลัก
+		faceBlock(client, scaffoldDigTarget);
+		selectToolForBlock(client, client.level.getBlockState(scaffoldDigTarget));
+		client.options.keyUp.setDown(false);
+		client.options.keySprint.setDown(false);
+		client.options.keyJump.setDown(false);
+		client.options.keyAttack.setDown(true);
+		return true;
+	}
+
+	private static void resetSurvival() {
+		SURVIVAL.reset();
+		Shelter.reset();
+		shelterExit = null;
+		escapeTarget = null;
+		shieldThreat = null;
+		shieldHoldUntil = 0;
+		lavaRefuge = null;
+		alarmedMobs.clear();
+		followWaiting = false;
+	}
+
+	private static void releaseBackOff(Minecraft client) {
+		if (backingOff) client.options.keyDown.setDown(false);
+		backingOff = false;
+		// โล่ยกค้างเฉพาะ tick ที่สั่ง พฤติกรรมอื่นจะได้ไม่เดินช้าเพราะปุ่มค้าง
+		if (shieldUp) client.options.keyUse.setDown(false);
+		shieldUp = false;
+	}
+
+	// ===================== เดินตาม (/autobot follow) =====================
+
+	private static void startFollow(Minecraft client, String query) {
+		followQuery = query.trim();
+		followWaiting = false;
+		LEADER.reset();
+		TRAVEL.reset();
+		portalTarget = null;
+		leaderRestSpot = null;
+		arrivedBeside = false;
+		targetWood = null;
+		targetOre = null;
+		clearPath();
+		String who = followQuery.isEmpty() ? "the nearest player" : followQuery;
+		chatMessage(client, "Following " + who + ". Use /autobot follow stop to end.");
+		if (client.level != null && findLeader(client) == null) {
+			chatMessage(client, "I cannot see " + who + " yet. I will look for them in this world.");
+		}
+		if (!autoMode) chatMessage(client, "Press , to start the bot.");
+	}
+
+	private static void stopFollow(Minecraft client) {
+		if (followQuery == null) return;
+		followQuery = null;
+		followWaiting = false;
+		workAnchor = null;
+		LEADER.reset();
+		TRAVEL.reset();
+		clearPath();
+		if (autoMode) stopInputs(client);
+		chatMessage(client, "Stopped following.");
+	}
+
+	/** เปลี่ยนมิติแล้วเส้นทางและเป้าหมายในโลกเดิมใช้ไม่ได้อีก */
+	private static void handleDimensionChange(Minecraft client) {
+		var dimension = client.level.dimension();
+		if (dimension.equals(currentDimension)) return;
+		if (currentDimension != null) {
+			TRAVEL.reset();
+			clearPath();
+			resetSurvival();
+			targetWood = null;
+			targetOre = null;
+			targetItem = null;
+			targetItemStack = null;
+			targetAnimal = null;
+			targetForage = null;
+			pillarBase = null;
+			stuckAnchor = null;
+			placedScaffold.clear();
+		}
+		currentDimension = dimension;
+		portalTarget = null;
+	}
+
+	private static LivingEntity findLeader(Minecraft client) {
+		var player = client.player;
+		List<LivingEntity> living = new ArrayList<>();
+		for (var entity : client.level.entitiesForRendering()) {
+			if (entity == player || !(entity instanceof LivingEntity other) || !other.isAlive()) continue;
+			// เจอตัวเดิมที่ตามอยู่: เลือกตัวนั้น ไม่สลับไปตัวชนิดเดียวกันที่อยู่ใกล้กว่า
+			if (other.getUUID().equals(LEADER.id())) {
+				LEADER.seen(other);
+				return other;
+			}
+			living.add(other);
+		}
+		if (LEADER.id() != null) return null;
+		List<FollowTargets.Candidate> candidates = new ArrayList<>();
+		for (LivingEntity entity : living) {
+			boolean isPlayer = entity instanceof net.minecraft.world.entity.player.Player;
+			candidates.add(new FollowTargets.Candidate(entity.getId(),
+					isPlayer ? entity.getScoreboardName() : null,
+					entity.getCustomName() == null ? null : entity.getCustomName().getString(),
+					entityPath(entity), player.distanceTo(entity)));
+		}
+		FollowTargets.Candidate chosen = FollowTargets.choose(followQuery, candidates);
+		LivingEntity leader = chosen == null ? null : (LivingEntity) client.level.getEntity(chosen.id());
+		if (leader != null) LEADER.seen(leader);
+		return leader;
+	}
+
+	private static void runFollowStep(Minecraft client) {
+		var player = client.player;
+		followWaiting = false;
+		if (runTicks % 20 == 0) LEADER.request(client, followQuery);
+		LivingEntity leader = findLeader(client);
+		if (leader != null) {
+			portalTarget = null;
+			double distance = player.distanceTo(leader);
+			if (avoidLavaBeside(client, leader, distance)) return;
+			if (mayWorkBeside(leader, distance) && runFollowWork(client, leader)) return;
+			workAnchor = null;
+			if (!arrivedBeside || distance > WORK_LEASH) dropWorkTargets();
+			if (distance <= FOLLOW_DISTANCE && player.hasLineOfSight(leader)) {
+				waitBeside(client, leader);
+				return;
+			}
+			travelTo(client, followPoint(client, leader), distance <= FOLLOW_DISTANCE ? 1.5 : 2.5);
+			return;
+		}
+		workAnchor = null;
+		dropWorkTargets();
+		LeaderTracker.Report report = LEADER.report();
+		if (report != null && !report.dimension().equals(client.level.dimension())) {
+			followThroughPortal(client);
+			return;
+		}
+		BlockPos destination = report != null ? report.position() : LEADER.lastSeen(client.level.dimension());
+		if (destination != null && destination.distSqr(player.blockPosition()) > 9.0) {
+			travelTo(client, destination, 2.5);
+			return;
+		}
+		stopInputs(client);
+		followWaiting = true;
+		oreNotice(client, "Lost sight of the one I am following. Waiting here.");
+	}
+
+	/**
+	 * ลาวาไหลเข้ามาตอนอยู่ข้างคนที่ตาม: ถอยไปจุดปลอดภัยก่อนที่จะโดนตัว และไม่เดินกลับเข้าไปขณะรอบตัวเขายังมีลาวาไหล
+	 * @return true ถ้า tick นี้ใช้ไปกับการหลบ
+	 */
+	private static boolean avoidLavaBeside(Minecraft client, LivingEntity leader, double distance) {
+		if (distance > LAVA_WATCH) {
+			lavaRefuge = null;
+			return false;
+		}
+		var level = client.level;
+		BlockPos feet = standingCell(client);
+		if (lavaRefuge == null) {
+			if (Hazards.isDangerousStand(level, feet) || flowingLavaWithin(level, feet, 2)) {
+				lavaRefuge = findLavaRefuge(client, feet, leader.blockPosition());
+				if (lavaRefuge == null) return false;
+			} else if (distance > FOLLOW_DISTANCE && flowingLavaWithin(level, leader.blockPosition(), 2)) {
+				stopInputs(client);
+				followWaiting = true;
+				return true;
+			} else {
+				return false;
+			}
+		}
+		if (feet.distSqr(lavaRefuge) <= 1.0 || flowingLavaWithin(level, lavaRefuge, 2)) {
+			lavaRefuge = null; // ถึงแล้ว หรือลาวาไหลมาถึง: tick หน้าประเมินใหม่
+			stopInputs(client);
+			return true;
+		}
+		travelTo(client, lavaRefuge, 1.0);
+		return true;
+	}
+
+	/** ลาวาที่กำลังไหล (ไม่ใช่บ่อนิ่ง) ในรัศมีแนวราบ ตั้งแต่พื้นถึงเหนือหัว */
+	private static boolean flowingLavaWithin(ClientLevel level, BlockPos center, int radius) {
+		for (BlockPos pos : BlockPos.betweenClosed(center.offset(-radius, -1, -radius), center.offset(radius, 3, radius))) {
+			var fluid = level.getFluidState(pos);
+			if (fluid.is(FluidTags.LAVA) && !fluid.isSource()) return true;
+		}
+		return false;
+	}
+
+	/** จุดยืนที่ห่างลาวาไหล เลือกจุดที่ใกล้ทั้งตัวเองและคนที่ตาม */
+	private static BlockPos findLavaRefuge(Minecraft client, BlockPos feet, BlockPos leader) {
+		BlockPos best = null;
+		double bestScore = Double.MAX_VALUE;
+		for (BlockPos pos : BlockPos.betweenClosed(feet.offset(-7, -1, -7), feet.offset(7, 1, 7))) {
+			double score = pos.distSqr(feet) + pos.distSqr(leader);
+			if (score >= bestScore || !canStandAt(client.level, pos) || Hazards.isDangerousStand(client.level, pos)
+					|| flowingLavaWithin(client.level, pos, 3)) {
+				continue;
+			}
+			best = pos.immutable();
+			bestScore = score;
+		}
+		return best;
+	}
+
+	private static void travelTo(Minecraft client, BlockPos destination, double range) {
+		var player = client.player;
+		client.options.keyUse.setDown(false);
+		List<LivingEntity> lethal = findLethal(client);
+		TravelNavigator.Status status = TRAVEL.travel(client, destination, range, followBuild,
+				feet -> lethal.stream().anyMatch(mob -> mob.distanceToSqr(feet.getX() + 0.5, feet.getY(),
+						feet.getZ() + 0.5) < LETHAL_NO_GO * LETHAL_NO_GO));
+		if (status == TravelNavigator.Status.NO_PATH) {
+			client.options.keyAttack.setDown(false);
+			moveToward(client, destination.getX() + 0.5 - player.getX(), destination.getZ() + 0.5 - player.getZ());
+		} else if (status == TravelNavigator.Status.ARRIVED) {
+			stopInputs(client);
+			followWaiting = true;
+		}
+	}
+
+	/** เป้าหมายบินหรือกระโดดอยู่กลางอากาศ: ไปยืนบนพื้นใต้ตัวเขา ไม่ต่อเสาขึ้นไปหา */
+	private static BlockPos followPoint(Minecraft client, LivingEntity leader) {
+		BlockPos at = leader.blockPosition();
+		if (isGrounded(client, leader)) return at;
+		for (int down = 0; down <= 48; down++) {
+			BlockPos floor = at.below(down + 1);
+			if (!isEmptyCollision(client.level, floor) || !client.level.getFluidState(floor).isEmpty()) return floor.above();
+		}
+		return at;
+	}
+
+	/** ยืนบนอะไรสักอย่างหรืออยู่ในน้ำ (ค่า onGround ของเอนทิตีอื่นฝั่ง client เชื่ออย่างเดียวไม่ได้) */
+	private static boolean isGrounded(Minecraft client, LivingEntity entity) {
+		return entity.onGround() || entity.isInWater() || !isEmptyCollision(client.level,
+				BlockPos.containing(entity.getX(), entity.getY() - 0.2, entity.getZ()));
+	}
+
+	private static void waitBeside(Minecraft client, LivingEntity leader) {
+		var player = client.player;
+		clearPath();
+		TRAVEL.reset();
+		// ระหว่างรอ: เก็บของที่หล่นใกล้ๆ และขุดดินสำรองไว้ก่อที่หลบ
+		ItemEntity drop = findNearbyItem(client);
+		if (drop != null && player.distanceTo(drop) < 4.0 && leader.distanceTo(drop) < 6.0) {
+			client.options.keyAttack.setDown(false);
+			moveToward(client, drop.getX() - player.getX(), drop.getZ() - player.getZ());
+			return;
+		}
+		if (stockShelterBlocks(client)) return;
+		stopInputs(client);
+		faceEntity(player, leader);
+		followWaiting = true;
+	}
+
+	/**
+	 * แวะทำงานได้เมื่อเดินมาถึงตัวแล้วและเขาหยุดอยู่กับที่สักพัก
+	 * (ถ้าทำงานทันทีที่เข้าระยะ บอทจะตัดไม้กลางทางแทนที่จะตามไปให้ถึง)
+	 */
+	private static boolean mayWorkBeside(LivingEntity leader, double distance) {
+		if (leaderRestSpot == null || leader.blockPosition().distSqr(leaderRestSpot) > LEADER_MOVED * LEADER_MOVED) {
+			leaderRestSpot = leader.blockPosition().immutable();
+			leaderRestSince = runTicks;
+			arrivedBeside = false;
+		}
+		if (distance <= FOLLOW_DISTANCE + 1.0) arrivedBeside = true;
+		return arrivedBeside && distance <= WORK_LEASH && runTicks - leaderRestSince >= REST_BEFORE_WORK;
+	}
+
+	/** แวะทำงานใกล้คนที่ตาม (หาอาหาร ขุดแร่ที่สั่งไว้ ตัดไม้) คืน true ถ้า tick นี้ใช้ทำงาน */
+	private static boolean runFollowWork(Minecraft client, LivingEntity leader) {
+		if (isCrafting() || CookingManager.isBusy()) {
+			workAnchor = leader.blockPosition();
+		} else {
+			// เป้าหมายกำลังเดินทางหรือลอยตัวอยู่: ตามก่อน
+			if (!isGrounded(client, leader) || leader.isInWater() || client.player.isInWater()) return false;
+			workAnchor = leader.blockPosition();
+		}
+		if (runTicks >= workScanTick) {
+			workScanTick = runTicks + 20;
+			if (foodAuto) checkAutoFood(client);
+			workAvailable = foodWorkAvailable(client) || oreWorkAvailable(client) || woodWorkAvailable(client);
+		}
+		if (!workAvailable) return false;
+		if (updateStuckWatchdog(client)) return true;
+		if (targetItem != null && (!targetItem.isAlive() || ++itemChaseTicks > 200)) {
+			if (targetItem.isAlive()) ignoredItems.add(targetItem.getId());
+			targetItem = null;
+			targetItemStack = null;
+			clearPath();
+		}
+		if (targetItem == null && !isOnOwnScaffold(client) && pillarBase == null) {
+			ItemEntity drop = findNearbyItem(client);
+			if (drop != null && withinLeash(drop.blockPosition())) {
+				targetItem = drop;
+				itemChaseTicks = 0;
+				targetItemStack = drop.getItem().copy();
+				targetItemCountBefore = countMatchingItems(client, targetItemStack);
+				itemCollectionStatus = ItemCollectionStatus.APPROACHING;
+			}
+		}
+		if (targetItem != null) {
+			handleItem(client);
+			return true;
+		}
+		if (foodWorkAvailable(client) && runFoodTask(client)) return true;
+		if (oreWorkAvailable(client)) {
+			runOreTask(client);
+			return true;
+		}
+		return woodWorkAvailable(client) && runGatherStep(client, false);
+	}
+
+	private static boolean foodWorkAvailable(Minecraft client) {
+		if (cookFurnace != null && runTicks >= cookReadyTick) return withinLeash(cookFurnace);
+		if (!foodTaskActive()) return false;
+		if (foodStock(client) >= foodTaskTarget || countItemPath(client, "wheat") >= 3) return true;
+		return switch (foodSource) {
+			case HUNT -> (targetAnimal != null && targetAnimal.isAlive()) || findHuntTarget(client) != null;
+			case FRUIT -> targetForage != null
+					|| findBlockNearby(client, 16, 6, pos -> isForageReady(client.level, pos)) != null;
+			case FARM -> targetForage != null
+					|| findBlockNearby(client, 16, 4, pos -> isMatureCrop(client.level, pos)) != null;
+		};
+	}
+
+	private static boolean oreWorkAvailable(Minecraft client) {
+		if (oreTask == null) return false;
+		int level = bestPickaxeLevel(client);
+		return level >= oreTask.requiredLevel() && level != OreCatalog.NO_PICKAXE
+				&& (targetOre != null || findOreForTask(client, level) != null);
+	}
+
+	private static boolean woodWorkAvailable(Minecraft client) {
+		if (oreTask != null || !ResourcePlanner.needsMoreWood(countLogs(client))) return false;
+		return targetWood != null || isOnOwnScaffold(client) || findNearbyLog(client, (int) WORK_LEASH) != null;
+	}
+
+	private static boolean withinLeash(BlockPos pos) {
+		return followQuery == null || workAnchor == null || pos.distSqr(workAnchor) <= WORK_LEASH * WORK_LEASH;
+	}
+
+	private static void dropWorkTargets() {
+		targetWood = null;
+		targetOre = null;
+		targetAnimal = null;
+		targetForage = null;
+		targetItem = null;
+		targetItemStack = null;
+		pillarBase = null;
+		workAvailable = false;
+		workScanTick = 0;
+	}
+
+	/** เป้าหมายอยู่อีกมิติ: ไปที่พอร์ทัลใกล้จุดที่เห็นเขาล่าสุด แล้วยืนในพอร์ทัลจนข้ามไป */
+	private static void followThroughPortal(Minecraft client) {
+		var player = client.player;
+		if (isPortal(client, player.blockPosition())) {
+			stopInputs(client);
+			TRAVEL.reset();
+			followWaiting = true;
+			return;
+		}
+		BlockPos spot = LEADER.lastSeen(client.level.dimension());
+		if (spot == null) {
+			stopInputs(client);
+			followWaiting = true;
+			oreNotice(client, "The one I follow is in another dimension. Take me near the portal they used.");
+			return;
+		}
+		if (portalTarget != null && !isPortal(client, portalTarget)) portalTarget = null;
+		if (portalTarget == null && runTicks % 10 == 0) {
+			double best = Double.MAX_VALUE;
+			for (BlockPos pos : BlockPos.betweenClosed(spot.offset(-16, -8, -16), spot.offset(16, 8, 16))) {
+				if (!isPortal(client, pos) || isPortal(client, pos.below())) continue;
+				double distance = pos.distSqr(spot);
+				if (distance < best) {
+					best = distance;
+					portalTarget = pos.immutable();
+				}
+			}
+		}
+		if (portalTarget == null) {
+			if (spot.distSqr(player.blockPosition()) > 9.0) {
+				travelTo(client, spot, 2.5);
+			} else {
+				stopInputs(client);
+				followWaiting = true;
+				oreNotice(client, "The one I follow left this dimension and I cannot find the portal.");
+			}
+			return;
+		}
+		double dx = portalTarget.getX() + 0.5 - player.getX();
+		double dz = portalTarget.getZ() + 0.5 - player.getZ();
+		if (Math.hypot(dx, dz) <= 2.5 && Math.abs(portalTarget.getY() - player.getY()) <= 1.0) {
+			TRAVEL.reset();
+			client.options.keyAttack.setDown(false);
+			moveToward(client, dx, dz);
+			client.options.keySprint.setDown(false);
+		} else {
+			travelTo(client, portalTarget, 1.5);
+		}
+	}
+
+	private static boolean isPortal(Minecraft client, BlockPos pos) {
+		return blockPath(client.level, pos).endsWith("_portal");
 	}
 
 	// [1] กำหนดชุดสถานะการนำทาง
@@ -2053,27 +3004,8 @@ public class TemplateModClient implements ClientModInitializer {
         if (targetChanged || activePath.isEmpty() || nextBlocked || offPath || pathRefreshCooldown-- <= 0) {
             List<BlockPos> goals = goalSupplier.get();
 
-            // นิยามเงื่อนไข Passability สำหรับสแกนพื้นที่ผ่านได้ (ต้องไม่เป็นลาวา และมีพื้นยืน)
-            GridPathfinder.Passability passability = new GridPathfinder.Passability() {
-                @Override
-                public boolean canStandAt(BlockPos feet) {
-                    return TemplateModClient.canStandAt(client.level, feet);
-                }
-
-                @Override
-                public boolean hasFloorAt(BlockPos floor) {
-                    return !isLava(client.level, floor) && !isEmptyCollision(client.level, floor)
-                            && !isTallCollision(client.level, floor);
-                }
-
-                @Override
-                public boolean isClear(BlockPos position) {
-                    return isEmptyCollision(client.level, position);
-                }
-            };
-
             // เรียกใช้อัลกอริทึม A* เพื่อค้นหาเส้นทาง
-            activePath = PATHFINDER.findPathToAny(here, goals, passability, 1800);
+            activePath = PATHFINDER.findPathToAny(here, goals, safePassability(client, here), 1800);
             pathTarget = target.immutable();
             pathIndex = activePath.size() > 1 ? 1 : 0;
             pathRefreshCooldown = 10; // รีเซ็ต Cooldown การสแกน A* ใหม่เป็น 10 Ticks
@@ -2131,36 +3063,51 @@ public class TemplateModClient implements ClientModInitializer {
 		return next.getY() > here.getY() && isEmptyCollision(client.level, here.above(2));
 	}
 
-	private static LivingEntity findNearbyHostile(Minecraft client) {
+	/** ศัตรูที่อยู่ในระยะอันตราย เรียงจากใกล้ไปไกล */
+	private static List<LivingEntity> findHostiles(Minecraft client) {
 		var player = client.player;
 		if (player == null || client.level == null) {
-			return null;
+			return List.of();
 		}
 		// Slime ไม่ได้สืบทอด Monster ใน Minecraft เวอร์ชันนี้ แต่เป็น Enemy เช่นเดียวกับศัตรูทั่วไป
-		return client.level.getEntitiesOfClass(
+		List<LivingEntity> hostiles = client.level.getEntitiesOfClass(
 				LivingEntity.class,
-				player.getBoundingBox().inflate(24.0),
-				mob -> mob instanceof Enemy && mob.isAlive()
-						&& mob.distanceToSqr(player) <= safeDistance(mob) * safeDistance(mob)
-						// ไม่นับมอนสเตอร์ในถ้ำใต้ดินหรือหลังกำแพงที่มองไม่เห็น ยกเว้นตัวที่อยู่ใกล้มาก
-						&& (player.hasLineOfSight(mob)
-								|| (mob.distanceToSqr(player) <= 25.0 && Math.abs(mob.getY() - player.getY()) <= 2.0))
+				player.getBoundingBox().inflate(32.0),
+				mob -> {
+					if (!(mob instanceof Enemy) || !mob.isAlive() || !isProvoked(mob)) return false;
+					double range = safeDistance(mob) + (alarmedMobs.contains(mob.getId()) ? ALARM_MARGIN : 0.0);
+					return mob.distanceToSqr(player) <= range * range
+							// ไม่นับมอนสเตอร์ในถ้ำใต้ดินหรือหลังกำแพงที่มองไม่เห็น ยกเว้นตัวที่อยู่ใกล้มาก
+							&& (player.hasLineOfSight(mob)
+									|| (mob.distanceToSqr(player) <= 25.0 && Math.abs(mob.getY() - player.getY()) <= 2.0));
+				}
 		).stream()
-				.min((first, second) -> Double.compare(
+				.sorted((first, second) -> Double.compare(
 						first.distanceToSqr(player), second.distanceToSqr(player)))
-				.orElse(null);
+				.toList();
+		alarmedMobs.clear();
+		hostiles.forEach(mob -> alarmedMobs.add(mob.getId()));
+		return hostiles;
 	}
 
-	/** ระยะนี้กัน Creeper ระเบิด และกัน Warden ที่โจมตีแรง/ไกลกว่ามอนสเตอร์ทั่วไป */
+	/** Enderman และ Zombified Piglin ไม่โจมตีก่อน ตีมันก่อนคือหาเรื่องตาย จึงนับเฉพาะตอนมันโกรธแล้ว */
+	private static boolean isProvoked(LivingEntity mob) {
+		String path = entityPath(mob);
+		if (!path.equals("enderman") && !path.equals("zombified_piglin")) return true;
+		return mob instanceof net.minecraft.world.entity.Mob angry && angry.isAggressive();
+	}
+
+	/** ระยะนี้กัน Creeper ระเบิด กัน Warden และให้ทันก่อนมอนสเตอร์ยิงไกล */
 	private static double safeDistance(LivingEntity mob) {
 		if (mob instanceof Warden) return 24.0;
-		if (mob instanceof Creeper) return 12.0;
-		return 12.0;
+		return switch (entityPath(mob)) {
+			case "skeleton", "stray", "bogged", "parched", "pillager" -> RANGED_DISTANCE;
+			default -> 12.0;
+		};
 	}
 
-	private static boolean mustKeepDistanceFrom(LivingEntity mob, net.minecraft.client.player.LocalPlayer player) {
-		return (mob instanceof Creeper || mob instanceof Warden)
-				&& player.distanceToSqr(mob) <= safeDistance(mob) * safeDistance(mob);
+	private static boolean mustKeepDistanceFrom(LivingEntity mob) {
+		return mob instanceof Creeper || mob instanceof Warden;
 	}
 
 	/** เริ่มกินเมื่อระดับอาหารต่ำ แล้วถือปุ่มใช้ไอเทมจนอาหารกลับมาเต็ม */
@@ -2168,8 +3115,7 @@ public class TemplateModClient implements ClientModInitializer {
 		var player = client.player;
 		if (player == null) return false;
 		int food = player.getFoodData().getFoodLevel();
-		if (!autoEating && food > 14) return false;
-		if (autoEating && food >= 20) {
+		if (food >= 20) {
 			stopEating(client, true);
 			return false;
 		}
@@ -2203,7 +3149,8 @@ public class TemplateModClient implements ClientModInitializer {
 		player.getInventory().setSelectedSlot(foodSlot);
 		client.options.keyUp.setDown(false);
 		client.options.keyAttack.setDown(false);
-		client.options.keyUse.setDown(true);
+		// กำลังยกโล่ค้างอยู่ ต้องปล่อยปุ่มก่อนหนึ่ง tick ไม่งั้นเกมยกโล่ต่อและไม่ได้กิน
+		client.options.keyUse.setDown(!isUsing(client, InteractionHand.OFF_HAND));
 		return true;
 	}
 
@@ -2243,9 +3190,17 @@ public class TemplateModClient implements ClientModInitializer {
 			return;
 		}
 
+		selectWeapon(client);
 		faceEntity(player, targetMob);
 		double distance = player.distanceTo(targetMob);
 		boolean mayWalk = !isOnOwnScaffold(client);
+		// ระหว่างรอดาบฟื้นแรง ยกโล่กัน (ถ้ามี) และถอยออกห่างให้มอนสเตอร์ตีไม่ถึง
+		shieldUp = CombatGear.holdsShield(client) && distance < 4.0 && player.getAttackStrengthScale(0.5F) < 0.9F;
+		client.options.keyUse.setDown(shieldUp);
+		if (mayWalk && distance < 2.5 && player.getAttackStrengthScale(0.5F) < 0.9F) {
+			client.options.keyDown.setDown(true);
+			backingOff = true;
+		}
 		client.options.keyUp.setDown(mayWalk && distance > 2.8);
 		client.options.keySprint.setDown(mayWalk && distance > 3.5);
 		client.options.keyJump.setDown(false);
@@ -2476,7 +3431,9 @@ public class TemplateModClient implements ClientModInitializer {
 		for (BlockPos pos : BlockPos.betweenClosed(
 				origin.offset(-radius, -verticalRadius, -radius),
 				origin.offset(radius, verticalRadius, radius))) {
-			if (!isLog(client.level, pos) || unreachableLogs.contains(pos)) {
+			if (!isLog(client.level, pos) || unreachableLogs.contains(pos) || !withinLeash(pos)
+					// ตอนเดินตามตัดเฉพาะต้นไม้จริง ไม่รื้อบ้านไม้ของคนที่ตาม
+					|| (followQuery != null && !hasNaturalLeaves(client, pos))) {
 				continue;
 			}
 			double distance = pos.distToCenterSqr(player.position());
@@ -2517,6 +3474,15 @@ public class TemplateModClient implements ClientModInitializer {
 			}
 		}
 		return total;
+	}
+
+	/** มีใบไม้ที่เกิดเอง (ไม่ใช่ใบที่ผู้เล่นวาง) อยู่ใกล้ด้านบน */
+	private static boolean hasNaturalLeaves(Minecraft client, BlockPos log) {
+		for (BlockPos pos : BlockPos.betweenClosed(log.offset(-2, 0, -2), log.offset(2, 7, 2))) {
+			BlockState state = client.level.getBlockState(pos);
+			if (state.is(BlockTags.LEAVES) && !booleanProperty(state, "persistent")) return true;
+		}
+		return false;
 	}
 
 	private static boolean isLog(net.minecraft.client.multiplayer.ClientLevel level, BlockPos pos) {
@@ -2579,6 +3545,13 @@ public class TemplateModClient implements ClientModInitializer {
 		// อยู่ในระยะตีแล้ว: ไม่ต้องตรวจทางข้างหน้า (บล็อกข้างหน้ามักเป็นลำต้นเอง) แค่หันไปตี
 		blockedTicks = 0;
 		facePosition(player, dx, dy, dz);
+		// มีคนหรือสัตว์บังลำต้นอยู่: ขยับเข้าไปให้พ้นก่อนตี
+		if (isAimingAtEntity(client) && Math.hypot(dx, dz) > 1.8) {
+			client.options.keyAttack.setDown(false);
+			moveToward(client, dx, dz);
+			client.options.keySprint.setDown(false);
+			return;
+		}
 		if (!selectTool(client, "axe")) return;
 		client.options.keyUp.setDown(false);
 		client.options.keySprint.setDown(false);
@@ -2742,6 +3715,7 @@ public class TemplateModClient implements ClientModInitializer {
 		BlockPos feet = client.player.blockPosition();
 		BlockPos best = null;
 		double bestDistance = Double.MAX_VALUE;
+		var builds = new com.example.client.navigation.BuildGuard(level);
 		for (int ox = -2; ox <= 2; ox++) {
 			for (int oz = -2; oz <= 2; oz++) {
 				if (ox == 0 && oz == 0) continue;
@@ -2750,7 +3724,7 @@ public class TemplateModClient implements ClientModInitializer {
 					BlockState state = level.getBlockState(pos);
 					if (!state.is(BlockTags.DIRT) || REPLANT.isSite(pos.above())) continue;
 					// ต้องโล่งด้านบน (isAir กันไม่ให้ขุดดินใต้ต้นกล้า/ดอกไม้)
-					if (!level.getBlockState(pos.above()).isAir()) continue;
+					if (!level.getBlockState(pos.above()).isAir() || builds.isNearBuild(pos)) continue;
 					double distance = pos.distToCenterSqr(client.player.getEyePosition());
 					if (distance < bestDistance && distance <= 16.0) {
 						best = pos.immutable();
@@ -2854,6 +3828,7 @@ public class TemplateModClient implements ClientModInitializer {
 	/** ตกน้ำลึก (ไม่มีพื้นให้ยืน) หรือหัวจมน้ำ */
 	private static boolean needsToSwim(Minecraft client) {
 		var player = client.player;
+		if (player.isInLava()) return true;
 		if (!player.isInWater()) return false;
 		return player.isUnderWater() || !canStandAt(client.level, player.blockPosition());
 	}
@@ -3080,6 +4055,8 @@ public class TemplateModClient implements ClientModInitializer {
 		unstuckDigTarget = null;
 		CookingManager.reset();
 		CraftingManager.cancel(client);
+		resetSurvival();
+		releaseBackOff(client);
 		if (!deathRecoveryPending) {
 			RL_EPISODE.addReward(RewardConfig.defaults().deathPenalty());
 			deathRecoveryPending = true;
@@ -3143,6 +4120,7 @@ public class TemplateModClient implements ClientModInitializer {
 	}
 
 	private static void stopInputs(Minecraft client) {
+		releaseBackOff(client);
 		client.options.keyUp.setDown(false);
 		client.options.keySprint.setDown(false);
 		client.options.keyAttack.setDown(false);

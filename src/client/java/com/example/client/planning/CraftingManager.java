@@ -479,8 +479,11 @@ public final class CraftingManager {
 	private static ToolRecipe chooseRecipe(Inventory inventory, String toolType) {
 		// หินมาก่อนทอง: เครื่องมือทองขุดแร่เหล็กไม่ได้ (ระดับเท่าไม้) และพังเร็ว
 		String[] materialIds = {"diamond", "iron_ingot", "cobblestone", "cobbled_deepslate", "blackstone", "gold_ingot"};
-		int[] materialCounts = toolType.equals("shovel") ? new int[]{1} : new int[]{3};
-		int requiredMaterial = materialCounts[0];
+		int requiredMaterial = switch (toolType) {
+			case "shovel" -> 1;
+			case "sword" -> 2;
+			default -> 3;
+		};
 		int stickIndex = findInventoryIndex(inventory, "stick", 2);
 		if (stickIndex < 0) return null;
 
@@ -496,13 +499,9 @@ public final class CraftingManager {
 			Item output = BuiltInRegistries.ITEM.getOptional(
 					Identifier.fromNamespaceAndPath("minecraft", prefix + "_" + toolType)).orElse(null);
 			if (output == null) continue;
-			int[] materialCells;
-			int[] stickCells = {4, 7};
-			if (toolType.equals("axe")) materialCells = new int[]{0, 1, 3};
-			else if (toolType.equals("shovel")) materialCells = new int[]{1};
-			else if (toolType.equals("pickaxe")) materialCells = new int[]{0, 1, 2};
-			else return null;
-			return new ToolRecipe(materialIndex, stickIndex, materialCells, stickCells, output);
+			int[] materialCells = materialCells(toolType);
+			if (materialCells == null) return null;
+			return new ToolRecipe(materialIndex, stickIndex, materialCells, stickCells(toolType), output);
 		}
 
 		// Planks are a universal fallback for a wooden tool.
@@ -512,14 +511,26 @@ public final class CraftingManager {
 			Item output = BuiltInRegistries.ITEM.getOptional(
 					Identifier.fromNamespaceAndPath("minecraft", "wooden_" + toolType)).orElse(null);
 			if (output == null) return null;
-			int[] materialCells;
-			if (toolType.equals("axe")) materialCells = new int[]{0, 1, 3};
-			else if (toolType.equals("shovel")) materialCells = new int[]{1};
-			else if (toolType.equals("pickaxe")) materialCells = new int[]{0, 1, 2};
-			else return null;
-			return new ToolRecipe(slot, stickIndex, materialCells, new int[]{4, 7}, output);
+			int[] materialCells = materialCells(toolType);
+			if (materialCells == null) return null;
+			return new ToolRecipe(slot, stickIndex, materialCells, stickCells(toolType), output);
 		}
 		return null;
+	}
+
+	/** ช่องในตาราง 3x3 สำหรับวัสดุของเครื่องมือแต่ละชนิด (null = ไม่รู้จัก) */
+	private static int[] materialCells(String toolType) {
+		return switch (toolType) {
+			case "axe" -> new int[]{0, 1, 3};
+			case "shovel" -> new int[]{1};
+			case "pickaxe" -> new int[]{0, 1, 2};
+			case "sword" -> new int[]{1, 4};
+			default -> null;
+		};
+	}
+
+	private static int[] stickCells(String toolType) {
+		return toolType.equals("sword") ? new int[]{7} : new int[]{4, 7};
 	}
 
 	private static int findInventoryIndex(Inventory inventory, String itemPath, int count) {

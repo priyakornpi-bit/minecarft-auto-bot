@@ -100,13 +100,19 @@ public final class BlockPlacer {
 	}
 
 	/** วางไอเทมในช่อง hotbar ลงบนหน้าบนของบล็อก support (เหมือนคลิกขวาที่พื้น) */
-	@SuppressWarnings("null")
 	public static boolean placeOnTop(Minecraft client, int hotbarSlot, BlockPos support) {
+		return place(client, hotbarSlot, support, Direction.UP);
+	}
+
+	/** คลิกขวาที่หน้า face ของบล็อก support เพื่อวางบล็อกติดกับหน้านั้น */
+	@SuppressWarnings("null")
+	public static boolean place(Minecraft client, int hotbarSlot, BlockPos support, Direction face) {
 		if (client.player == null || client.gameMode == null || hotbarSlot < 0 || hotbarSlot > 8) return false;
 		client.player.getInventory().setSelectedSlot(hotbarSlot);
 		BlockHitResult hit = new BlockHitResult(
-				new Vec3(support.getX() + 0.5, support.getY() + 1.0, support.getZ() + 0.5),
-				Direction.UP, support, false);
+				new Vec3(support.getX() + 0.5 + face.getStepX() * 0.5, support.getY() + 0.5 + face.getStepY() * 0.5,
+						support.getZ() + 0.5 + face.getStepZ() * 0.5),
+				face, support, false);
 		@SuppressWarnings("null")
 		boolean placed = client.gameMode.useItemOn(client.player, InteractionHand.MAIN_HAND, hit).consumesAction();
 		if (placed) client.player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
