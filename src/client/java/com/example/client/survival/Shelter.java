@@ -22,6 +22,7 @@ public final class Shelter {
 	private static int stalledTicks;
 	private static int lastMissing;
 	private static BlockPos failedAt;
+	private static boolean sneaking;
 
 	private Shelter() {
 	}
@@ -34,6 +35,7 @@ public final class Shelter {
 	}
 
 	public static void reset() {
+		releaseSneak(Minecraft.getInstance());
 		center = null;
 		stalledTicks = 0;
 		failedAt = null;
@@ -81,10 +83,14 @@ public final class Shelter {
 			return false;
 		}
 		List<Part> parts = missing(client, center);
-		if (parts.isEmpty()) return true;
+		if (parts.isEmpty()) {
+			releaseSneak(client);
+			return true;
+		}
 		if (++stalledTicks > GIVE_UP_TICKS) {
 			failedAt = center;
 			center = null;
+			releaseSneak(client);
 			return false;
 		}
 		// ตัวกว้าง 0.6 บล็อก เยื้องจากกลางช่องเกิน 0.2 จะล้ำเข้าช่องกำแพง
@@ -93,6 +99,7 @@ public final class Shelter {
 			player.setYRot((float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0));
 		}
 		options.keyShift.setDown(offCentre);
+		sneaking = offCentre;
 		options.keyUp.setDown(offCentre);
 		if (placeCooldown > 0) placeCooldown--;
 		for (Part part : parts) {
@@ -108,6 +115,7 @@ public final class Shelter {
 			lastMissing = remaining;
 			stalledTicks = 0;
 		}
+		if (remaining == 0) releaseSneak(client); // สร้างเสร็จแล้วจะไม่ถูกเรียกอีก ต้องปล่อยตรงนี้
 		return true;
 	}
 
@@ -118,7 +126,7 @@ public final class Shelter {
 	public static boolean open(Minecraft client, Direction side) {
 		var player = client.player;
 		client.options.keyUp.setDown(false);
-		client.options.keyShift.setDown(false);
+		releaseSneak(client);
 		for (BlockPos pos : new BlockPos[]{center.relative(side).above(), center.relative(side)}) {
 			if (!isSolid(client, pos)) continue;
 			double dx = pos.getX() + 0.5 - player.getX();
@@ -132,6 +140,11 @@ public final class Shelter {
 		client.options.keyAttack.setDown(false);
 		center = null;
 		return true;
+	}
+
+	private static void releaseSneak(Minecraft client) {
+		if (sneaking) client.options.keyShift.setDown(false);
+		sneaking = false;
 	}
 
 	/** ก้อนที่ยังขาด เรียงตามลำดับที่วางได้จริง: กำแพงล่าง → บน → เสาค้ำหลังคา → หลังคา */

@@ -478,7 +478,7 @@ public final class CraftingManager {
 
 	private static ToolRecipe chooseRecipe(Inventory inventory, String toolType) {
 		// หินมาก่อนทอง: เครื่องมือทองขุดแร่เหล็กไม่ได้ (ระดับเท่าไม้) และพังเร็ว
-		String[] materialIds = {"diamond", "iron_ingot", "cobblestone", "cobbled_deepslate", "blackstone", "gold_ingot"};
+		String[] materialIds = {"iron_ingot", "cobblestone", "cobbled_deepslate", "blackstone", "gold_ingot"};
 		int requiredMaterial = switch (toolType) {
 			case "shovel" -> 1;
 			case "sword" -> 2;
@@ -491,7 +491,6 @@ public final class CraftingManager {
 			int materialIndex = findInventoryIndex(inventory, materialId, requiredMaterial);
 			if (materialIndex < 0) continue;
 			String prefix = switch (materialId) {
-				case "diamond" -> "diamond";
 				case "iron_ingot" -> "iron";
 				case "gold_ingot" -> "golden";
 				default -> "stone";

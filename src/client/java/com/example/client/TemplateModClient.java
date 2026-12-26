@@ -253,6 +253,9 @@ public class TemplateModClient implements ClientModInitializer {
 	private static boolean hadPickaxe;
 	/** อยู่ใกล้คนที่ตามไม่เกินนี้จึงเฝ้าระวังลาวาไหล (ไกลกว่านี้ตัวนำทางเป็นคนเลี่ยง) */
 	private static final double LAVA_WATCH = 10.0;
+	/** จำนวน tick สูงสุดที่รอให้ลาวาข้างหัวหน้าหยุดไหลก่อนเดินตามต่อ (3 วินาที) */
+	private static final int LAVA_HOLD_MAX = 60;
+	private static int lavaHoldTicks;
 	/** จุดที่กำลังถอยไปหลบลาวา (null = ไม่ได้หลบ) */
 	private static BlockPos lavaRefuge;
 	/** ระยะจากคนที่ตามที่ยังแวะทำงาน (ตัดไม้ หาอาหาร ขุดแร่) ได้ */
@@ -541,6 +544,7 @@ public class TemplateModClient implements ClientModInitializer {
 				message(client, "Automatic mode enabled: moving, gathering wood, defending, and mining.");
 			} else {
 				stopInputs(client);
+				Shelter.reset();
 				finishRun(client, "Stopped by user.");
 				message(client, "Automatic mode disabled.");
 			}
@@ -571,6 +575,7 @@ public class TemplateModClient implements ClientModInitializer {
 
 		if (autoMode && reportActive && (client.player == null || client.level == null || client.getSingleplayerServer() == null)) {
 			autoMode = false;
+			Shelter.reset();
 			stopInputs(client);
 			finishRun(client, "World closed or Singleplayer session ended.");
 			return;
@@ -1594,10 +1599,12 @@ public class TemplateModClient implements ClientModInitializer {
 		var level = client.level;
 		BlockPos feet = standingCell(client);
 		BlockPos ahead = feet.relative(client.player.getDirection());
+		var builds = new com.example.client.navigation.BuildGuard(level);
 		for (BlockPos pos : new BlockPos[]{ahead.above(), ahead}) {
 			if (isEmptyCollision(level, pos)) continue;
 			BlockState state = level.getBlockState(pos);
 			if (state.getDestroySpeed(level, pos) < 0 || state.hasBlockEntity() || !isSafeToBreak(level, pos)) continue;
+			if (builds.isNearBuild(pos) || (isLog(level, pos) && !hasNaturalLeaves(client, pos))) continue;
 			return pos.immutable();
 		}
 		return null;
@@ -2542,6 +2549,7 @@ public class TemplateModClient implements ClientModInitializer {
 		shieldThreat = null;
 		shieldHoldUntil = 0;
 		lavaRefuge = null;
+		lavaHoldTicks = 0;
 		alarmedMobs.clear();
 		followWaiting = false;
 	}
@@ -2677,8 +2685,10 @@ public class TemplateModClient implements ClientModInitializer {
 	 * @return true ถ้า tick นี้ใช้ไปกับการหลบ
 	 */
 	private static boolean avoidLavaBeside(Minecraft client, LivingEntity leader, double distance) {
+		if (distance <= FOLLOW_DISTANCE) lavaHoldTicks = 0;
 		if (distance > LAVA_WATCH) {
 			lavaRefuge = null;
+			lavaHoldTicks = 0;
 			return false;
 		}
 		var level = client.level;
@@ -2687,7 +2697,9 @@ public class TemplateModClient implements ClientModInitializer {
 			if (Hazards.isDangerousStand(level, feet) || flowingLavaWithin(level, feet, 2)) {
 				lavaRefuge = findLavaRefuge(client, feet, leader.blockPosition());
 				if (lavaRefuge == null) return false;
-			} else if (distance > FOLLOW_DISTANCE && flowingLavaWithin(level, leader.blockPosition(), 2)) {
+			} else if (distance > FOLLOW_DISTANCE && lavaHoldTicks < LAVA_HOLD_MAX && flowingLavaWithin(level, leader.blockPosition(), 2)) {
+				// รอให้ลาวาข้างคนที่ตามหยุดไหล แต่รอได้จำกัดเวลา: ถ้าเขายืนข้างลาวาไหลนิ่งๆ จะรอค้างตลอดไม่ได้
+				lavaHoldTicks++;
 				stopInputs(client);
 				followWaiting = true;
 				return true;
@@ -3431,16 +3443,12 @@ public class TemplateModClient implements ClientModInitializer {
 		for (BlockPos pos : BlockPos.betweenClosed(
 				origin.offset(-radius, -verticalRadius, -radius),
 				origin.offset(radius, verticalRadius, radius))) {
-			if (!isLog(client.level, pos) || unreachableLogs.contains(pos) || !withinLeash(pos)
-					// ตอนเดินตามตัดเฉพาะต้นไม้จริง ไม่รื้อบ้านไม้ของคนที่ตาม
-					|| (followQuery != null && !hasNaturalLeaves(client, pos))) {
-				continue;
-			}
+			if (!isLog(client.level, pos) || unreachableLogs.contains(pos) || !withinLeash(pos)) continue;
 			double distance = pos.distToCenterSqr(player.position());
-			if (distance < bestDistance && distance <= (double) radius * radius) {
-				best = pos.immutable();
-				bestDistance = distance;
-			}
+			if (distance >= bestDistance || distance > (double) radius * radius) continue;
+			if (!hasNaturalLeaves(client, pos)) continue;
+			best = pos.immutable();
+			bestDistance = distance;
 		}
 		return best;
 	}
@@ -3476,8 +3484,16 @@ public class TemplateModClient implements ClientModInitializer {
 		return total;
 	}
 
-	/** มีใบไม้ที่เกิดเอง (ไม่ใช่ใบที่ผู้เล่นวาง) อยู่ใกล้ด้านบน */
+	/** ต้นไม้จริง: มีใบที่เกิดเองใกล้ท่อนนี้ หรือใกล้ยอดลำต้นเดียวกัน (ต้นใหญ่ใบอยู่สูงเกินระยะสแกนจากโคน) */
 	private static boolean hasNaturalLeaves(Minecraft client, BlockPos log) {
+		if (hasNaturalLeavesNear(client, log)) return true;
+		BlockPos top = log;
+		for (int i = 0; i < 32 && isLog(client.level, top.above()); i++) top = top.above();
+		return top.getY() - log.getY() > 5 && hasNaturalLeavesNear(client, top);
+	}
+
+	/** มีใบไม้ที่เกิดเอง (ไม่ใช่ใบที่ผู้เล่นวาง) อยู่ใกล้ด้านบน */
+	private static boolean hasNaturalLeavesNear(Minecraft client, BlockPos log) {
 		for (BlockPos pos : BlockPos.betweenClosed(log.offset(-2, 0, -2), log.offset(2, 7, 2))) {
 			BlockState state = client.level.getBlockState(pos);
 			if (state.is(BlockTags.LEAVES) && !booleanProperty(state, "persistent")) return true;

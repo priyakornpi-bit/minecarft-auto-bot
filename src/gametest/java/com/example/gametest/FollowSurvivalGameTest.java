@@ -327,6 +327,10 @@ public class FollowSurvivalGameTest implements FabricClientGameTest {
 		command(nether + "fill " + (netherX - 8) + " 70 -8 " + (netherX + 20) + " 76 8 air");
 		buildPortal("minecraft:the_nether", netherX, 70, 0);
 		addFriend(portalX, 3);
+		// ปิดงานหาอาหารชั่วคราว: บอทที่หิวจะออกไปล่าสัตว์ในระยะ 16 บล็อก ซึ่งถูกต้อง แต่ทำให้ฉากนี้วัดการข้ามมิติไม่ได้
+		// หยุดงานที่ค้างอยู่ด้วย เพราะ auto off กันแค่การเริ่มงานใหม่
+		context.runOnClient(client -> client.player.connection.sendCommand("autobot food stop"));
+		context.runOnClient(client -> client.player.connection.sendCommand("autobot food auto off"));
 		try {
 			startFollowing("Friend");
 			observe(100);
@@ -340,6 +344,8 @@ public class FollowSurvivalGameTest implements FabricClientGameTest {
 			expectNear("Friend", "after following back");
 			expectUnhurt();
 		} finally {
+			// คืนค่าก่อนขั้นตอนอื่น เพื่อให้ทำงานแม้ stop() หรือ removeFriend() จะโยน exception
+			context.runOnClient(client -> client.player.connection.sendCommand("autobot food auto on"));
 			removeFriend();
 			stop();
 			command("execute in minecraft:overworld run tp @p " + x + " " + FLOOR_Y + " 0");

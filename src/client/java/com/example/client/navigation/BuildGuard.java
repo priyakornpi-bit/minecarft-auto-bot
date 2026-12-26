@@ -16,12 +16,12 @@ import net.minecraft.world.level.block.state.BlockState;
 public final class BuildGuard {
 	/** ระยะรอบบล็อก (ทุกแกน) ที่ถ้าเจอของคนทำจะไม่ขุด 3 = โคนกำแพงสูง 3 ที่มีคบไฟด้านบน */
 	private static final int RADIUS = 3;
-	private static final String[] SUFFIXES = {"_planks", "_stairs", "_slab", "_fence", "_fence_gate", "_door",
-			"_trapdoor", "_wool", "_concrete", "bricks", "glass", "glass_pane", "torch", "lantern",
-			"_glazed_terracotta"};
+	private static final String[] SUFFIXES = {"_planks", "_stairs", "_slab", "_wall", "_fence", "_fence_gate",
+			"_door", "_trapdoor", "_wool", "_concrete", "_shulker_box", "_carpet", "bricks", "glass",
+			"glass_pane", "torch", "lantern", "_glazed_terracotta"};
 	/** crafting_table ไม่อยู่ในรายการ เพราะบอทวางเองระหว่างทาง */
 	private static final Set<String> EXACT = Set.of("ladder", "chest", "trapped_chest", "barrel", "furnace",
-			"blast_furnace", "smoker", "bookshelf", "anvil", "scaffolding", "rail");
+			"blast_furnace", "smoker", "bookshelf", "anvil", "scaffolding", "rail", "hopper", "shulker_box", "enchanting_table");
 
 	private final ClientLevel level;
 	/** chunk section ไหนมีของคนทำบ้าง ภูมิประเทศล้วนจะข้ามการตรวจทีละบล็อกได้ */
@@ -32,6 +32,7 @@ public final class BuildGuard {
 	}
 
 	static boolean isCraftedPath(String path) {
+		if (path.equals("moss_carpet") || path.equals("pale_moss_carpet")) return false;
 		if (EXACT.contains(path) || path.endsWith("_bed") || path.endsWith("_sign")) return true;
 		for (String suffix : SUFFIXES) {
 			if (path.endsWith(suffix)) return true;
